@@ -1,0 +1,614 @@
+import { NextResponse } from "next/server";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { z } from "zod";
+import { db } from "@/db";
+import {
+  bookingBatches,
+  bookings,
+  checkoutAddons,
+  classSessions,
+  discountCoupons,
+  fixedSubscriptionSlots,
+  fixedSubscriptions,
+  orderItems,
+  orders,
+  packPlans,
+} from "@/db/schema";
+import { FALLBACK_PACK_PLANS } from "@/lib/fallback-data";
+import {
+  createMpCheckoutPreference,
+  createMpPreapprovalMandate,
+  hasRealMercadoPagoToken,
+} from "@/lib/mercadopago";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import {
+  computeNextFixedSubscriptionWindow,
+  computePackExpirationUtc,
+  toArgentinaTime,
+} from "@/lib/timezone";
+import { recordLegalTermsAcceptance } from "@/server/actions/terms";
+import {
+  demoCreateBankTransferOrder,
+  demoSimulateOrderApproval,
+  getDemoState,
+} from "@/server/demo/local-demo-store";
+import { isDatabaseConfigured } from "@/server/queries/public-site";
+import {
+  sendBookingAndVoucherConfirmation,
+  sendPackPurchaseWithSixHourPolicy,
+  sendPartnerAddonSaleAlert,
+} from "@/server/services/notifications";
+
+const addonSelectionSchema = z.object({
+  addonId: z.string().min(1),
+  quantity: z.number().int().min(1).max(5),
+});
+
+const createCheckoutSchema = z.object({
+  packPlanId: z.string().min(1),
+  cartSessionIds: z.array(z.string()).default([]),
+  addonsSelected: z.array(addonSelectionSchema).default([]),
+  fixedSlotIds: z.array(z.string()).default([]),
+  couponCode: z.string().trim().optional(),
+  paymentMethod: z.enum(["MERCADOPAGO", "BANK_TRANSFER"]).default("MERCADOPAGO"),
+  transferReference: z.string().trim().optional(),
+  acceptedTermsVersion: z.number().int().positive(),
+});
+
+export async function POST(request: Request) {
+  try {
+    const body = await request.json();
+    const parsed = createCheckoutSchema.parse(body);
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
+
+    // =========================================================================
+    // MODO DEMO LOCAL (SIN SUPABASE CONFIGURADO AÚN)
+    // =========================================================================
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      const plan = FALLBACK_PACK_PLANS.find((p) => p.id === parsed.packPlanId);
+      if (!plan) {
+        return NextResponse.json({ error: "Pack no encontrado." }, { status: 404 });
+      }
+
+      let discountArs = 0;
+      if (parsed.couponCode) {
+        const clean = parsed.couponCode.toUpperCase().trim();
+        const foundCoupon = demo.coupons.find(
+          (c) => c.code === clean && c.isActive
+        );
+        if (foundCoupon && plan.priceArs >= foundCoupon.minOrderArs) {
+          discountArs =
+            foundCoupon.discountType === "PERCENTAGE"
+              ? Math.round((plan.priceArs * foundCoupon.discountValue) / 100)
+              : Math.min(plan.priceArs, foundCoupon.discountValue);
+        }
+      }
+
+      let addonsTotal = 0;
+      for (const sel of parsed.addonsSelected) {
+        const addon = demo.addons.find((a) => a.id === sel.addonId && a.isActive);
+        if (addon) addonsTotal += addon.priceArs * sel.quantity;
+      }
+
+      const finalTotalArs =
+        Math.max(0, plan.priceArs - discountArs) + addonsTotal;
+
+      if (parsed.paymentMethod === "BANK_TRANSFER") {
+        if (!plan.allowBankTransfer) {
+          return NextResponse.json(
+            { error: "Este pack no tiene habilitado el pago por transferencia." },
+            { status: 400 }
+          );
+        }
+        demoCreateBankTransferOrder({
+          packPlanId: plan.id,
+          transferReference: parsed.transferReference || "Comprobante enviado",
+          totalArs: finalTotalArs,
+          termsVersion: parsed.acceptedTermsVersion,
+        });
+        return NextResponse.json({
+          checkoutUrl: `${appUrl}/mi-cuenta?pago=revision`,
+          mode: "BANK_TRANSFER_UNDER_REVIEW",
+        });
+      }
+
+      const simUrl = new URL("/checkout/simulador", appUrl);
+      simUrl.searchParams.set("packId", plan.id);
+      simUrl.searchParams.set("packName", plan.name);
+      simUrl.searchParams.set("totalArs", String(finalTotalArs));
+      simUrl.searchParams.set("discountArs", String(discountArs));
+      simUrl.searchParams.set("termsVersion", String(parsed.acceptedTermsVersion));
+      if (parsed.cartSessionIds.length > 0) {
+        simUrl.searchParams.set("cart", parsed.cartSessionIds.join(","));
+      }
+      if (parsed.addonsSelected.length > 0) {
+        simUrl.searchParams.set(
+          "addons",
+          encodeURIComponent(JSON.stringify(parsed.addonsSelected))
+        );
+      }
+      if (parsed.fixedSlotIds.length > 0) {
+        simUrl.searchParams.set("fixedSlots", parsed.fixedSlotIds.join(","));
+      }
+
+      return NextResponse.json({
+        checkoutUrl: simUrl.toString(),
+        mode: "DEMO_SANDBOX",
+      });
+    }
+
+    // =========================================================================
+    // MODO PRODUCTIVO POSTGRESQL TRANSACCIONAL
+    // =========================================================================
+    const supabase = await createSupabaseServerClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (!user) {
+      return NextResponse.json(
+        { error: "Ingresá con tu email antes de continuar al pago." },
+        { status: 401 }
+      );
+    }
+
+    const isFixedSubscriptionInit = parsed.fixedSlotIds.length > 0;
+
+    const checkoutTx = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT public.release_expired_booking_holds()`);
+
+      const [plan] = await tx
+        .select()
+        .from(packPlans)
+        .where(
+          and(eq(packPlans.id, parsed.packPlanId), eq(packPlans.isActive, true))
+        );
+
+      if (!plan) {
+        throw new Error("El pack seleccionado no está disponible.");
+      }
+
+      if (isFixedSubscriptionInit) {
+        if (!plan.supportsFixedSchedule) {
+          throw new Error(
+            "El plan seleccionado no admite modalidad de horario fijo semanal."
+          );
+        }
+        if (parsed.paymentMethod !== "MERCADOPAGO") {
+          throw new Error(
+            "Los horarios fijos requieren obligatoriamente adhesión a débito automático con MercadoPago."
+          );
+        }
+        if (
+          plan.fixedWeeklySlots &&
+          parsed.fixedSlotIds.length !== plan.fixedWeeklySlots
+        ) {
+          throw new Error(
+            `Para el ${plan.name} debés elegir exactamente ${plan.fixedWeeklySlots} ${
+              plan.fixedWeeklySlots === 1 ? "horario fijo semanal" : "horarios fijos semanales"
+            }.`
+          );
+        }
+      }
+
+      if (
+        parsed.paymentMethod === "BANK_TRANSFER" &&
+        !plan.allowBankTransfer
+      ) {
+        throw new Error(
+          "Este pack se abona exclusivamente de forma automática por MercadoPago."
+        );
+      }
+
+      if (
+        parsed.cartSessionIds.length > 0 &&
+        parsed.cartSessionIds.length > plan.sessionsCount
+      ) {
+        throw new Error(
+          `Tenés ${parsed.cartSessionIds.length} clases en tu selección y el ${plan.name} incluye ${plan.sessionsCount}.`
+        );
+      }
+
+      // Cupón opcional
+      let discountArs = 0;
+      let couponId: string | null = null;
+      if (parsed.couponCode) {
+        const cleanCode = parsed.couponCode.toUpperCase().trim();
+        const [coupon] = await tx
+          .select()
+          .from(discountCoupons)
+          .where(
+            and(
+              eq(discountCoupons.code, cleanCode),
+              eq(discountCoupons.isActive, true)
+            )
+          )
+          .for("update");
+
+        if (!coupon) throw new Error("El código promocional no es válido.");
+        if (coupon.validUntil && coupon.validUntil < new Date()) {
+          throw new Error("El código promocional ya venció.");
+        }
+        if (coupon.maxUsesTotal && coupon.usesCount >= coupon.maxUsesTotal) {
+          throw new Error("El código promocional agotó sus usos.");
+        }
+        if (plan.priceArs < coupon.minOrderArs) {
+          throw new Error(
+            `El cupón requiere un mínimo de $${coupon.minOrderArs.toLocaleString("es-AR")}.`
+          );
+        }
+
+        discountArs =
+          coupon.discountType === "PERCENTAGE"
+            ? Math.round((plan.priceArs * coupon.discountValue) / 100)
+            : Math.min(plan.priceArs, coupon.discountValue);
+        couponId = coupon.id;
+
+        await tx
+          .update(discountCoupons)
+          .set({ usesCount: sql`${discountCoupons.usesCount} + 1` })
+          .where(eq(discountCoupons.id, coupon.id));
+      }
+
+      // Extras / Upsells seleccionados en el Checkout (estilo PedidosYa)
+      let addonsTotalArs = 0;
+      const verifiedAddons: Array<{
+        addon: typeof checkoutAddons.$inferSelect;
+        quantity: number;
+      }> = [];
+
+      if (parsed.addonsSelected.length > 0) {
+        const addonIds = parsed.addonsSelected.map((a) => a.addonId);
+        const dbAddons = await tx
+          .select()
+          .from(checkoutAddons)
+          .where(
+            and(
+              inArray(checkoutAddons.id, addonIds),
+              eq(checkoutAddons.isActive, true)
+            )
+          );
+
+        const addonMap = new Map(dbAddons.map((a) => [a.id, a]));
+        for (const reqAddon of parsed.addonsSelected) {
+          const found = addonMap.get(reqAddon.addonId);
+          if (!found) continue;
+          const qty = Math.min(reqAddon.quantity, found.maxQtyPerOrder);
+          addonsTotalArs += found.priceArs * qty;
+          verifiedAddons.push({ addon: found, quantity: qty });
+        }
+      }
+
+      const subtotalArs = plan.priceArs;
+      const netPackArs = Math.max(0, subtotalArs - discountArs);
+      const totalArs = netPackArs + addonsTotalArs;
+      const orderId = crypto.randomUUID();
+
+      const legalMeta = await recordLegalTermsAcceptance(tx, {
+        userId: user.id,
+        acceptedTermsVersionNumber: parsed.acceptedTermsVersion,
+        contextType: "ORDER_CHECKOUT",
+        referenceId: orderId,
+      });
+
+      const initialPaymentStatus =
+        parsed.paymentMethod === "BANK_TRANSFER" ? "UNDER_REVIEW" : "PENDING";
+
+      const [createdOrder] = await tx
+        .insert(orders)
+        .values({
+          id: orderId,
+          userId: user.id,
+          subtotalArs,
+          discountArs,
+          addonsTotalArs,
+          totalArs,
+          couponId,
+          paymentMethod: parsed.paymentMethod,
+          paymentStatus: initialPaymentStatus,
+          transferReceiptUrl: parsed.transferReference || null,
+          termsVersionId: legalMeta.termsVersionId,
+          termsVersion: legalMeta.termsVersion,
+          termsAcceptedAt: legalMeta.termsAcceptedAt,
+        })
+        .returning();
+
+      let createdSubscriptionId: string | null = null;
+
+      if (isFixedSubscriptionInit) {
+        const nowAR = toArgentinaTime(new Date());
+        const [sub] = await tx
+          .insert(fixedSubscriptions)
+          .values({
+            userId: user.id,
+            packPlanId: plan.id,
+            mpPayerEmail: user.email ?? "",
+            status: "PENDING_AUTH",
+            recurringAmountArs: plan.priceArs,
+            billingLeadDays: 10,
+            anchorDayOfMonth: nowAR.getDate(),
+            termsVersionId: legalMeta.termsVersionId,
+            termsVersion: legalMeta.termsVersion,
+            termsAcceptedAt: legalMeta.termsAcceptedAt,
+          })
+          .returning();
+
+        createdSubscriptionId = sub.id;
+
+        await tx.insert(fixedSubscriptionSlots).values(
+          parsed.fixedSlotIds.map((slotId) => ({
+            subscriptionId: sub.id,
+            weeklyScheduleId: slotId,
+            isActive: true,
+          }))
+        );
+
+        await tx.insert(orderItems).values({
+          orderId: createdOrder.id,
+          itemType: "FIXED_SUBSCRIPTION_INIT",
+          referenceId: sub.id,
+          titleSnapshot: `${plan.name} (Adhesión Horario Fijo)`,
+          unitPriceArs: netPackArs,
+          quantity: 1,
+          lineTotalArs: netPackArs,
+        });
+      } else {
+        await tx.insert(orderItems).values({
+          orderId: createdOrder.id,
+          itemType: plan.isSingleClass ? "SINGLE_CLASS" : "PACK_PLAN",
+          referenceId: plan.id,
+          titleSnapshot: plan.name,
+          unitPriceArs: netPackArs,
+          quantity: 1,
+          lineTotalArs: netPackArs,
+        });
+      }
+
+      for (const va of verifiedAddons) {
+        await tx.insert(orderItems).values({
+          orderId: createdOrder.id,
+          itemType: "CHECKOUT_ADDON",
+          referenceId: va.addon.id,
+          titleSnapshot: va.addon.title,
+          unitPriceArs: va.addon.priceArs,
+          quantity: va.quantity,
+          lineTotalArs: va.addon.priceArs * va.quantity,
+        });
+      }
+
+      // Bloqueo temporal (10 min) de turnos en carrito
+      const uniqueSortedSessionIds = Array.from(
+        new Set(parsed.cartSessionIds)
+      ).sort();
+      if (
+        uniqueSortedSessionIds.length > 0 &&
+        parsed.paymentMethod === "MERCADOPAGO"
+      ) {
+        const lockedSessions = await tx
+          .select()
+          .from(classSessions)
+          .where(inArray(classSessions.id, uniqueSortedSessionIds))
+          .orderBy(asc(classSessions.id))
+          .for("update");
+
+        const holdExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+        const batchId = crypto.randomUUID();
+
+        await tx.insert(bookingBatches).values({
+          id: batchId,
+          userId: user.id,
+          orderId: createdOrder.id,
+          totalClasses: lockedSessions.length,
+          termsVersionId: legalMeta.termsVersionId,
+          termsVersion: legalMeta.termsVersion,
+          termsAcceptedAt: legalMeta.termsAcceptedAt,
+        });
+
+        for (const sess of lockedSessions) {
+          if (sess.seatsOccupied >= sess.capacityTotal) {
+            throw new Error(
+              "Se acaba de ocupar la última cama en uno de los turnos elegidos."
+            );
+          }
+
+          await tx.insert(bookings).values({
+            batchId,
+            userId: user.id,
+            classSessionId: sess.id,
+            status: "PENDING_PAYMENT_HOLD",
+            holdExpiresAt,
+            termsVersion: legalMeta.termsVersion,
+            termsAcceptedAt: legalMeta.termsAcceptedAt,
+          });
+
+          await tx
+            .update(classSessions)
+            .set({
+              seatsOccupied: sql`${classSessions.seatsOccupied} + 1`,
+              lockVersion: sql`${classSessions.lockVersion} + 1`,
+            })
+            .where(eq(classSessions.id, sess.id));
+        }
+      }
+
+      return {
+        order: createdOrder,
+        plan,
+        netPackArs,
+        verifiedAddons,
+        createdSubscriptionId,
+      };
+    });
+
+    if (parsed.paymentMethod === "BANK_TRANSFER") {
+      return NextResponse.json({
+        checkoutUrl: `${appUrl}/mi-cuenta?pago=revision`,
+        mode: "BANK_TRANSFER_UNDER_REVIEW",
+      });
+    }
+
+    if (hasRealMercadoPagoToken()) {
+      // Si es Horario Fijo sin extras/carrito puntual, podemos enviar directo al mandato Preapproval,
+      // o cobrar Ciclo 1 + crear mandato programado a -10 días.
+      if (
+        checkoutTx.createdSubscriptionId &&
+        checkoutTx.verifiedAddons.length === 0
+      ) {
+        const cycle1End = computePackExpirationUtc(new Date(), 30);
+        const nowAR = toArgentinaTime(new Date());
+        const nextWin = computeNextFixedSubscriptionWindow({
+          currentPeriodEndUtc: cycle1End,
+          anchorDayOfMonth: nowAR.getDate(),
+          billingLeadDays: 10,
+        });
+
+        const mandate = await createMpPreapprovalMandate({
+          subscriptionId: checkoutTx.createdSubscriptionId,
+          payerEmail: user.email ?? "",
+          reason: `Pilates Club ® · Horario Fijo (${checkoutTx.plan.name})`,
+          recurringAmountArs: checkoutTx.plan.priceArs,
+          nextBillingDateUtc: nextWin.scheduledBillingAtUtc,
+          appUrl,
+        });
+
+        await db
+          .update(fixedSubscriptions)
+          .set({ mpPreapprovalId: mandate.id })
+          .where(eq(fixedSubscriptions.id, checkoutTx.createdSubscriptionId));
+      }
+
+      const mpItems = [
+        {
+          id: checkoutTx.plan.id,
+          title: `Pilates Club ® · ${checkoutTx.plan.name}`,
+          quantity: 1,
+          unitPriceArs: checkoutTx.netPackArs,
+        },
+        ...checkoutTx.verifiedAddons.map((va) => ({
+          id: va.addon.id,
+          title: `Extra Alianza · ${va.addon.title}`,
+          quantity: va.quantity,
+          unitPriceArs: va.addon.priceArs,
+        })),
+      ];
+
+      const prefResponse = await createMpCheckoutPreference({
+        orderId: checkoutTx.order.id,
+        payerEmail: user.email ?? "",
+        items: mpItems,
+        appUrl,
+      });
+
+      await db
+        .update(orders)
+        .set({ mpPreferenceId: prefResponse.id ?? null })
+        .where(eq(orders.id, checkoutTx.order.id));
+
+      return NextResponse.json({
+        checkoutUrl: prefResponse.init_point,
+        mode: "MERCADOPAGO_LIVE",
+      });
+    }
+
+    const simUrl = new URL("/checkout/simulador", appUrl);
+    simUrl.searchParams.set("orderId", checkoutTx.order.id);
+    simUrl.searchParams.set("packName", checkoutTx.plan.name);
+    simUrl.searchParams.set("totalArs", String(checkoutTx.order.totalArs));
+
+    return NextResponse.json({
+      checkoutUrl: simUrl.toString(),
+      mode: "DB_SANDBOX",
+    });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error
+            ? err.message
+            : "Error al iniciar el proceso de pago.",
+      },
+      { status: 400 }
+    );
+  }
+}
+
+export async function PUT(request: Request) {
+  if (process.env.NODE_ENV === "production" && hasRealMercadoPagoToken()) {
+    return NextResponse.json(
+      { error: "Simulador deshabilitado en producción." },
+      { status: 403 }
+    );
+  }
+
+  const body = await request.json();
+
+  if (!isDatabaseConfigured()) {
+    const demo = getDemoState();
+    const res = demoSimulateOrderApproval({
+      packPlanId: body.packPlanId,
+      cartSessionIds: body.cartSessionIds ?? [],
+      addonsSelected: body.addonsSelected ?? [],
+      discountArs: Number(body.discountArs ?? 0),
+      termsVersion: Number(body.termsVersion ?? 1),
+      fixedSlotIds: body.fixedSlotIds ?? [],
+    });
+    if (!res.ok) {
+      return NextResponse.json({ error: res.error }, { status: 400 });
+    }
+
+    // Registra las notificaciones automáticas también en el modo demo local
+    await sendPackPurchaseWithSixHourPolicy({
+      userId: demo.profile.id,
+      fullName: demo.profile.fullName,
+      email: demo.profile.email,
+      phoneE164: demo.profile.phoneE164,
+      whatsappOptIn: demo.profile.whatsappOptIn,
+      orderId: res.orderId,
+      packName: res.plan.name,
+      sessionsCount: res.plan.sessionsCount,
+    });
+
+    if (res.createdVouchers.length > 0) {
+      await sendBookingAndVoucherConfirmation({
+        userId: demo.profile.id,
+        fullName: demo.profile.fullName,
+        email: demo.profile.email,
+        phoneE164: demo.profile.phoneE164,
+        whatsappOptIn: demo.profile.whatsappOptIn,
+        referenceKey: res.orderId,
+        classesSummary: [],
+        vouchers: res.createdVouchers.map((v) => ({
+          code: v.voucherCode,
+          title: v.addonTitle,
+          partnerName: v.partnerName,
+        })),
+      });
+
+      for (const v of res.createdVouchers) {
+        await sendPartnerAddonSaleAlert({
+          voucherCode: v.voucherCode,
+          addonTitle: v.addonTitle,
+          priceArs: v.priceArs,
+          partnerName: v.partnerName,
+          partnerEmail: "pilatesclubb@gmail.com",
+          partnerWhatsapp: "+5491141811763",
+          studentName: demo.profile.fullName,
+          studentEmail: demo.profile.email,
+        });
+      }
+    }
+
+    return NextResponse.json({ ok: true });
+  }
+
+  const { fulfillApprovedOrderTransaction } = await import(
+    "@/server/services/booking-engine"
+  );
+  await fulfillApprovedOrderTransaction({
+    orderId: body.orderId,
+    mpPaymentId: `SANDBOX-${Date.now()}`,
+  });
+
+  return NextResponse.json({ ok: true });
+}

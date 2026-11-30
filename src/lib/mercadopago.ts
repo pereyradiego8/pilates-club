@@ -1,0 +1,203 @@
+import { createHmac, timingSafeEqual } from "crypto";
+import { MercadoPagoConfig, Payment, Preference } from "mercadopago";
+
+export function hasRealMercadoPagoToken(): boolean {
+  const token = process.env.MP_ACCESS_TOKEN;
+  return Boolean(token && !token.includes("...") && token.length > 20);
+}
+
+export function verifyMercadoPagoWebhookSignature(params: {
+  xSignature: string | null;
+  xRequestId: string | null;
+  dataId: string;
+  secret: string;
+}): boolean {
+  if (!params.xSignature || !params.xRequestId || !params.secret) return false;
+
+  const parts = Object.fromEntries(
+    params.xSignature.split(",").map((part) => {
+      const [k, v] = part.trim().split("=");
+      return [k, v];
+    })
+  );
+
+  const ts = parts.ts;
+  const v1 = parts.v1;
+  if (!ts || !v1) return false;
+
+  const manifest = `id:${params.dataId};request-id:${params.xRequestId};ts:${ts};`;
+  const computed = createHmac("sha256", params.secret)
+    .update(manifest)
+    .digest("hex");
+
+  try {
+    return timingSafeEqual(
+      Buffer.from(computed, "hex"),
+      Buffer.from(v1, "hex")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function createMpCheckoutPreference(params: {
+  orderId: string;
+  payerEmail: string;
+  items: Array<{
+    id: string;
+    title: string;
+    quantity: number;
+    unitPriceArs: number;
+  }>;
+  appUrl: string;
+}) {
+  const mpClient = new MercadoPagoConfig({
+    accessToken: process.env.MP_ACCESS_TOKEN!,
+  });
+  const preference = new Preference(mpClient);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
+
+  return await preference.create({
+    body: {
+      external_reference: params.orderId,
+      items: params.items.map((it) => ({
+        id: it.id,
+        title: it.title,
+        quantity: it.quantity,
+        currency_id: "ARS",
+        unit_price: it.unitPriceArs,
+      })),
+      payer: { email: params.payerEmail },
+      back_urls: {
+        success: `${params.appUrl}/mi-cuenta?pago=aprobado`,
+        pending: `${params.appUrl}/mi-cuenta?pago=pendiente`,
+        failure: `${params.appUrl}/reservar?pago=rechazado`,
+      },
+      auto_return: "approved",
+      notification_url: `${params.appUrl}/api/webhooks/mercadopago`,
+      expires: true,
+      expiration_date_from: now.toISOString(),
+      expiration_date_to: expiresAt.toISOString(),
+    },
+  });
+}
+
+export async function fetchMpPaymentById(paymentId: string) {
+  const mpClient = new MercadoPagoConfig({
+    accessToken: process.env.MP_ACCESS_TOKEN!,
+  });
+  const paymentApi = new Payment(mpClient);
+  return await paymentApi.get({ id: paymentId });
+}
+
+/**
+ * Crea un mandato de Suscripción (Preapproval API oficial de MercadoPago Argentina)
+ * cuyo `start_date` recurrente queda fijado en `scheduledBillingAtUtc` (8 a 10 días antes
+ * del fin del ciclo vigente), desacoplando el cobro del inicio del mes operativo.
+ */
+export async function createMpPreapprovalMandate(params: {
+  subscriptionId: string;
+  payerEmail: string;
+  reason: string;
+  recurringAmountArs: number;
+  nextBillingDateUtc: Date;
+  appUrl: string;
+}): Promise<{ id: string; init_point: string; status: string }> {
+  const res = await fetch("https://api.mercadopago.com/preapproval", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      external_reference: params.subscriptionId,
+      payer_email: params.payerEmail,
+      reason: params.reason,
+      auto_recurring: {
+        frequency: 1,
+        frequency_type: "months",
+        transaction_amount: params.recurringAmountArs,
+        currency_id: "ARS",
+        start_date: params.nextBillingDateUtc.toISOString(),
+      },
+      back_url: `${params.appUrl}/mi-cuenta?suscripcion=activa`,
+      status: "pending",
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(`MercadoPago Preapproval error: ${errBody}`);
+  }
+
+  return (await res.json()) as { id: string; init_point: string; status: string };
+}
+
+export async function cancelMpPreapprovalMandate(preapprovalId: string): Promise<void> {
+  if (!hasRealMercadoPagoToken() || preapprovalId.startsWith("SANDBOX-")) return;
+
+  const res = await fetch(
+    `https://api.mercadopago.com/preapproval/${encodeURIComponent(preapprovalId)}`,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ status: "cancelled" }),
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    console.error("Advertencia al cancelar preapproval en MP:", errText);
+  }
+}
+
+export async function updateMpPreapprovalCardToken(params: {
+  preapprovalId: string;
+  cardTokenId: string;
+}): Promise<void> {
+  if (!hasRealMercadoPagoToken() || params.preapprovalId.startsWith("SANDBOX-")) {
+    return;
+  }
+
+  const res = await fetch(
+    `https://api.mercadopago.com/preapproval/${encodeURIComponent(params.preapprovalId)}`,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ card_token_id: params.cardTokenId }),
+    }
+  );
+
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`No se pudo actualizar la tarjeta en MercadoPago: ${txt}`);
+  }
+}
+
+export async function fetchMpAuthorizedPayment(id: string): Promise<{
+  id: string;
+  preapproval_id: string;
+  external_reference?: string;
+  status: string;
+  payment?: { id?: string | number; status?: string };
+}> {
+  const res = await fetch(
+    `https://api.mercadopago.com/authorized_payments/${encodeURIComponent(id)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`,
+      },
+    }
+  );
+  if (!res.ok) {
+    throw new Error(`No se pudo consultar authorized_payment ${id}`);
+  }
+  return await res.json();
+}

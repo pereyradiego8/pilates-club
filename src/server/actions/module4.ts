@@ -1,0 +1,468 @@
+"use server";
+
+import { eq } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
+import { z } from "zod";
+import { db } from "@/db";
+import {
+  addonVouchers,
+  checkoutAddons,
+  discountCoupons,
+  fixedSubscriptions,
+  orders,
+} from "@/db/schema";
+import { updateMpPreapprovalCardToken } from "@/lib/mercadopago";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { computeNextFixedSubscriptionWindow } from "@/lib/timezone";
+import { getDemoState } from "@/server/demo/local-demo-store";
+import { isDatabaseConfigured } from "@/server/queries/public-site";
+import { fulfillApprovedOrderTransaction } from "@/server/services/booking-engine";
+import { cancelFixedSubscriptionByUser } from "@/server/services/fixed-subscriptions-engine";
+import { runAllDailyJobsBundle, runUpcomingClassRemindersJob } from "@/server/services/automation-jobs";
+import { requireAdminOrStaff } from "./admin-guard";
+
+// 1. GESTIÓN DE EXTRAS / UPSELLS DEL CHECKOUT (ALIANZAS SPA)
+const addonFormSchema = z.object({
+  id: z.string().optional(),
+  title: z.string().trim().min(3, "Ingresá el título del servicio."),
+  subtitle: z.string().trim().optional(),
+  description: z.string().trim().min(10, "Ingresá la descripción."),
+  conditionsText: z.string().trim().min(5, "Detallá las condiciones de canje."),
+  imageUrl: z.string().trim().optional(),
+  priceArs: z.coerce.number().int().positive("El precio debe ser mayor a $0."),
+  partnerName: z.string().trim().min(2, "Ingresá el nombre del Spa / Aliado."),
+  partnerNotifyEmail: z.string().email().optional().or(z.literal("")),
+  partnerNotifyWhatsapp: z.string().trim().optional(),
+  voucherValidityDays: z.coerce.number().int().min(7).max(365).default(45),
+});
+
+export async function saveCheckoutAddonAction(rawInput: unknown) {
+  try {
+    const data = addonFormSchema.parse(rawInput);
+
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      demo.addons.unshift({
+        id: `addon-${Date.now()}`,
+        title: data.title,
+        subtitle: data.subtitle ?? "Alianza Bienestar",
+        description: data.description,
+        conditionsText: data.conditionsText,
+        imageUrl:
+          data.imageUrl ||
+          "https://images.unsplash.com/photo-1570172619644-dfd03ed5d881?auto=format&fit=crop&w=600&q=80",
+        priceArs: data.priceArs,
+        partnerName: data.partnerName,
+        partnerNotifyEmail: data.partnerNotifyEmail || "pilatesclubb@gmail.com",
+        partnerNotifyWhatsapp: data.partnerNotifyWhatsapp || "+5491141811763",
+        voucherValidityDays: data.voucherValidityDays,
+        maxQtyPerOrder: 2,
+        isActive: true,
+        sortOrder: demo.addons.length + 1,
+      });
+      revalidatePath("/reservar");
+      revalidatePath("/admin/comercial");
+      return { ok: true as const };
+    }
+
+    await requireAdminOrStaff();
+    await db.insert(checkoutAddons).values({
+      title: data.title,
+      subtitle: data.subtitle || null,
+      description: data.description,
+      conditionsText: data.conditionsText,
+      imageUrl: data.imageUrl || null,
+      priceArs: data.priceArs,
+      partnerName: data.partnerName,
+      partnerNotifyEmail: data.partnerNotifyEmail || null,
+      partnerNotifyWhatsapp: data.partnerNotifyWhatsapp || null,
+      voucherValidityDays: data.voucherValidityDays,
+      maxQtyPerOrder: 2,
+      isActive: true,
+    });
+
+    revalidatePath("/reservar");
+    revalidatePath("/admin/comercial");
+    return { ok: true as const };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : "Error al guardar el extra.",
+    };
+  }
+}
+
+export async function toggleCheckoutAddonActiveAction(
+  id: string,
+  isActive: boolean
+) {
+  try {
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      const target = demo.addons.find((a) => a.id === id);
+      if (target) target.isActive = isActive;
+      revalidatePath("/reservar");
+      revalidatePath("/admin/comercial");
+      return { ok: true as const };
+    }
+
+    await requireAdminOrStaff();
+    await db
+      .update(checkoutAddons)
+      .set({ isActive })
+      .where(eq(checkoutAddons.id, id));
+    revalidatePath("/reservar");
+    revalidatePath("/admin/comercial");
+    return { ok: true as const };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : "Error al actualizar el extra.",
+    };
+  }
+}
+
+// 2. GESTIÓN DE CUPONES DE DESCUENTO
+const couponSchema = z.object({
+  code: z.string().trim().min(3).max(30),
+  discountType: z.enum(["PERCENTAGE", "FIXED_ARS"]),
+  discountValue: z.coerce.number().int().positive(),
+  minOrderArs: z.coerce.number().int().min(0).default(0),
+  maxUsesTotal: z.coerce.number().int().positive().optional(),
+  validUntilDate: z.string().optional(),
+});
+
+export async function saveDiscountCouponAction(rawInput: unknown) {
+  try {
+    const data = couponSchema.parse(rawInput);
+    const upperCode = data.code.toUpperCase().replace(/\s+/g, "");
+
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      demo.coupons.unshift({
+        id: `coup-${Date.now()}`,
+        code: upperCode,
+        discountType: data.discountType,
+        discountValue: data.discountValue,
+        appliesTo: "ALL",
+        minOrderArs: data.minOrderArs,
+        validFrom: new Date(),
+        validUntil: data.validUntilDate
+          ? new Date(`${data.validUntilDate}T23:59:59Z`)
+          : new Date(Date.now() + 60 * 86400000),
+        maxUsesTotal: data.maxUsesTotal ?? 100,
+        maxUsesPerUser: 1,
+        usesCount: 0,
+        isActive: true,
+      });
+      revalidatePath("/admin/comercial");
+      return { ok: true as const };
+    }
+
+    await requireAdminOrStaff();
+    await db.insert(discountCoupons).values({
+      code: upperCode,
+      discountType: data.discountType,
+      discountValue: data.discountValue,
+      appliesTo: "ALL",
+      minOrderArs: data.minOrderArs,
+      validUntil: data.validUntilDate
+        ? new Date(`${data.validUntilDate}T23:59:59Z`)
+        : null,
+      maxUsesTotal: data.maxUsesTotal ?? null,
+      isActive: true,
+    });
+
+    revalidatePath("/admin/comercial");
+    return { ok: true as const };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : "No se pudo crear el cupón.",
+    };
+  }
+}
+
+export async function toggleCouponActiveAction(id: string, isActive: boolean) {
+  try {
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      const c = demo.coupons.find((item) => item.id === id);
+      if (c) c.isActive = isActive;
+      revalidatePath("/admin/comercial");
+      return { ok: true as const };
+    }
+
+    await requireAdminOrStaff();
+    await db
+      .update(discountCoupons)
+      .set({ isActive })
+      .where(eq(discountCoupons.id, id));
+    revalidatePath("/admin/comercial");
+    return { ok: true as const };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : "Error al actualizar cupón.",
+    };
+  }
+}
+
+// 3. CANJE DE VOUCHERS SPA & APROBACIÓN DE TRANSFERENCIAS EN OPERACIÓN DIARIA
+export async function markVoucherRedeemedAction(voucherId: string) {
+  try {
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      const v = demo.vouchers.find((item) => item.id === voucherId);
+      if (v) {
+        v.status = "REDEEMED";
+        v.redeemedAt = new Date();
+      }
+      revalidatePath("/admin/operacion");
+      revalidatePath("/mi-cuenta");
+      return { ok: true as const };
+    }
+
+    await requireAdminOrStaff();
+    await db
+      .update(addonVouchers)
+      .set({ status: "REDEEMED", redeemedAt: new Date() })
+      .where(eq(addonVouchers.id, voucherId));
+
+    revalidatePath("/admin/operacion");
+    revalidatePath("/mi-cuenta");
+    return { ok: true as const };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : "No se pudo marcar el voucher.",
+    };
+  }
+}
+
+export async function approveBankTransferOrderAction(orderId: string) {
+  try {
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      const ord = demo.orders.find((o) => o.id === orderId);
+      if (ord) {
+        ord.paymentStatus = "APPROVED";
+        ord.paidAt = new Date();
+      }
+      revalidatePath("/admin/operacion");
+      revalidatePath("/mi-cuenta");
+      return { ok: true as const };
+    }
+
+    await requireAdminOrStaff();
+    await fulfillApprovedOrderTransaction({
+      orderId,
+      mpPaymentId: `TRANSFER-APPROVED-${Date.now()}`,
+    });
+
+    revalidatePath("/admin/operacion");
+    revalidatePath("/mi-cuenta");
+    return { ok: true as const };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : "Error al aprobar transferencia.",
+    };
+  }
+}
+
+// 4. ACCIONES DE HORARIO FIJO (BAJA VOLUNTARIA, CAMBIO DE TARJETA Y SIMULACIONES SANDBOX -10D)
+export async function cancelMyFixedSubscriptionAction(subscriptionId: string) {
+  try {
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      if (demo.fixedSubscription) {
+        demo.fixedSubscription.status = "CANCEL_SCHEDULED";
+        demo.fixedSubscription.cancelRequestedAt = new Date();
+      }
+      revalidatePath("/mi-cuenta");
+      revalidatePath("/admin/automatizaciones");
+      return { ok: true as const };
+    }
+
+    const supabase = await createSupabaseServerClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return { ok: false as const, error: "Sesión expirada." };
+
+    await cancelFixedSubscriptionByUser({
+      userId: user.id,
+      subscriptionId,
+    });
+
+    revalidatePath("/mi-cuenta");
+    revalidatePath("/reservar");
+    return { ok: true as const };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : "No se pudo procesar la baja.",
+    };
+  }
+}
+
+export async function updateMySubscriptionCardAction(params: {
+  subscriptionId: string;
+  cardTokenOrLastFour: string;
+}) {
+  try {
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      if (demo.fixedSubscription) {
+        demo.fixedSubscription.cardLastFour = params.cardTokenOrLastFour
+          .replace(/\D/g, "")
+          .slice(-4)
+          .padStart(4, "8");
+        if (demo.fixedSubscription.status === "PAST_DUE_GRACE") {
+          demo.fixedSubscription.status = "ACTIVE";
+        }
+      }
+      revalidatePath("/mi-cuenta");
+      return { ok: true as const };
+    }
+
+    const supabase = await createSupabaseServerClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return { ok: false as const, error: "Sesión expirada." };
+
+    const [sub] = await db
+      .select()
+      .from(fixedSubscriptions)
+      .where(eq(fixedSubscriptions.id, params.subscriptionId));
+
+    if (!sub || sub.userId !== user.id) {
+      return { ok: false as const, error: "Suscripción no encontrada." };
+    }
+
+    if (sub.mpPreapprovalId) {
+      await updateMpPreapprovalCardToken({
+        preapprovalId: sub.mpPreapprovalId,
+        cardTokenId: params.cardTokenOrLastFour,
+      });
+    }
+
+    if (sub.status === "PAST_DUE_GRACE") {
+      await db
+        .update(fixedSubscriptions)
+        .set({ status: "ACTIVE" })
+        .where(eq(fixedSubscriptions.id, sub.id));
+    }
+
+    revalidatePath("/mi-cuenta");
+    return { ok: true as const };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : "No se pudo actualizar el medio de pago.",
+    };
+  }
+}
+
+/**
+ * Simulador interactivo para verificar en vivo en Desarrollo Local todas las transiciones
+ * de la máquina de estados del débito anticipado (-10 días) y disparadores de cron.
+ */
+export async function simulateSubscriptionLifecycleEventAction(
+  eventType:
+    | "RENEW_DAY_MINUS_10_OK"
+    | "PAYMENT_REJECTED_GRACE"
+    | "CYCLE_END_CUTOFF"
+    | "RUN_ALL_CRONS"
+) {
+  try {
+    if (eventType === "RUN_ALL_CRONS") {
+      await runAllDailyJobsBundle();
+      await runUpcomingClassRemindersJob();
+      revalidatePath("/admin/automatizaciones");
+      revalidatePath("/mi-cuenta");
+      return {
+        ok: true as const,
+        message:
+          "Cron jobs ejecutados: avisos de vencimiento (-7d/-3d), pre-aviso de débito (-48h) y recordatorios de clase enviados.",
+      };
+    }
+
+    if (!isDatabaseConfigured()) {
+      const demo = getDemoState();
+      const sub = demo.fixedSubscription;
+      if (!sub) {
+        return {
+          ok: false as const,
+          error: "Primero activá un Horario Fijo desde 'Mi Cuenta -> Mi horario fijo'.",
+        };
+      }
+
+      if (eventType === "RENEW_DAY_MINUS_10_OK") {
+        const nextWin = computeNextFixedSubscriptionWindow({
+          currentPeriodEndUtc: sub.currentServiceEnd,
+          anchorDayOfMonth: sub.anchorDayOfMonth,
+          billingLeadDays: sub.billingLeadDays,
+        });
+        const afterNext = computeNextFixedSubscriptionWindow({
+          currentPeriodEndUtc: nextWin.nextServiceEndUtc,
+          anchorDayOfMonth: sub.anchorDayOfMonth,
+          billingLeadDays: sub.billingLeadDays,
+        });
+        sub.currentServiceEnd = nextWin.nextServiceEndUtc;
+        sub.nextBillingDate = afterNext.scheduledBillingAtUtc;
+        sub.status = "ACTIVE";
+        sub.cycleNumber += 1;
+
+        demo.ledger.unshift({
+          id: `demo-ren-${Date.now()}`,
+          createdAt: new Date(),
+          movementType: "SUBSCRIPTION_RENEWAL_CREDIT",
+          packName: sub.packName,
+          delta: 8,
+          balanceAfter: 8,
+          notes: `Renovación anticipada (-10d) Ciclo #${sub.cycleNumber} aprobada`,
+        });
+
+        revalidatePath("/mi-cuenta");
+        revalidatePath("/admin/automatizaciones");
+        return {
+          ok: true as const,
+          message: `Cobro anticipado (-10d) aprobado: ciclo extendido y próximo débito programado 10 días antes del nuevo vencimiento.`,
+        };
+      }
+
+      if (eventType === "PAYMENT_REJECTED_GRACE") {
+        sub.status = "PAST_DUE_GRACE";
+        revalidatePath("/mi-cuenta");
+        revalidatePath("/admin/automatizaciones");
+        return {
+          ok: true as const,
+          message:
+            "Simulado rechazo de tarjeta en Día -10: pasó a PAST_DUE_GRACE conservando su cama hasta el último día pago.",
+        };
+      }
+
+      if (eventType === "CYCLE_END_CUTOFF") {
+        sub.status =
+          sub.status === "CANCEL_SCHEDULED" ? "CANCELLED" : "EXPIRED_UNPAID";
+        revalidatePath("/mi-cuenta");
+        revalidatePath("/admin/automatizaciones");
+        return {
+          ok: true as const,
+          message:
+            "Corte de fin de ciclo ejecutado: mandato cancelado en MP y cupo fijo liberado automáticamente para el mes siguiente.",
+        };
+      }
+    }
+
+    return { ok: true as const, message: "Evento procesado." };
+  } catch (err) {
+    return {
+      ok: false as const,
+      error: err instanceof Error ? err.message : "Error en simulación.",
+    };
+  }
+}

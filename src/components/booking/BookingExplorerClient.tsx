@@ -1,0 +1,1196 @@
+"use client";
+
+import { useEffect, useMemo, useState, useTransition } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { format } from "date-fns";
+import { es } from "date-fns/locale";
+import {
+  BellRing,
+  Check,
+  Clock,
+  Gift,
+  Info,
+  Minus,
+  Plus,
+  ShoppingBag,
+  Sparkles,
+  Tag,
+  Trash2,
+  UserCheck,
+  X,
+} from "lucide-react";
+import { TermsAcceptanceCheckbox } from "@/components/legal/TermsAcceptanceCheckbox";
+import {
+  formatCurrencyARS,
+  formatDateAR,
+  formatTimeAR,
+  toArgentinaTime,
+} from "@/lib/timezone";
+import {
+  confirmBookingBatchAction,
+  joinClassWaitlistAction,
+} from "@/server/actions/bookings";
+import type { ExplorerClassCard } from "@/server/queries/booking-portal";
+import { useBookingCartStore } from "@/store/booking-cart";
+
+interface CheckoutAddonItem {
+  id: string;
+  title: string;
+  subtitle: string | null;
+  description: string;
+  conditionsText: string;
+  imageUrl: string | null;
+  priceArs: number;
+  partnerName: string;
+  maxQtyPerOrder: number;
+}
+
+interface BookingExplorerClientProps {
+  initialMode: "DISCIPLINE" | "COACH";
+  initialDisciplineSlug: string | null;
+  initialCoachSlug: string | null;
+  initialPackId: string | null;
+  isLiveDb: boolean;
+  isAuthenticated: boolean;
+  usableCredits: number;
+  disciplines: Array<{ id: string; slug: string; name: string }>;
+  coaches: Array<{
+    id: string;
+    slug: string;
+    name: string;
+    bio: string;
+    photoUrl: string;
+    specialties: string[];
+  }>;
+  packs: Array<{
+    id: string;
+    name: string;
+    sessionsCount: number;
+    priceArs: number;
+    validityDays: number;
+    activationTrigger: "ON_PURCHASE" | "ON_FIRST_BOOKING";
+    allowBankTransfer?: boolean;
+    badgeText: string | null;
+  }>;
+  addons: CheckoutAddonItem[];
+  terms: {
+    versionNumber: number;
+    title: string;
+    contentMarkdown: string;
+  };
+  sessions: ExplorerClassCard[];
+}
+
+export function BookingExplorerClient({
+  initialMode,
+  initialDisciplineSlug,
+  initialCoachSlug,
+  initialPackId,
+  isLiveDb,
+  isAuthenticated,
+  usableCredits,
+  disciplines,
+  coaches,
+  packs,
+  addons,
+  terms,
+  sessions,
+}: BookingExplorerClientProps) {
+  const router = useRouter();
+  const [hydrated, setHydrated] = useState(false);
+  const [isPending, startTransition] = useTransition();
+
+  const {
+    items: cartItems,
+    selectedPackId,
+    addOrRemoveClass,
+    removeClass,
+    clearClasses,
+    setSelectedPackId,
+  } = useBookingCartStore();
+
+  useEffect(() => {
+    setHydrated(true);
+    if (initialPackId) {
+      setSelectedPackId(initialPackId);
+      setCheckoutMode("BUY_PACK");
+      setDrawerOpen(true);
+    }
+  }, [initialPackId, setSelectedPackId]);
+
+  const [mode, setMode] = useState<"DISCIPLINE" | "COACH">(initialMode);
+  const [selectedDiscipline, setSelectedDiscipline] = useState<string>(
+    initialDisciplineSlug ?? "ALL"
+  );
+  const [selectedCoach, setSelectedCoach] = useState<string>(
+    initialCoachSlug ?? coaches[0]?.slug ?? ""
+  );
+
+  const availableDays = useMemo(() => {
+    const map = new Map<string, Date>();
+    for (const s of sessions) {
+      const arDate = toArgentinaTime(s.startsAtIso);
+      const key = format(arDate, "yyyy-MM-dd");
+      if (!map.has(key)) map.set(key, arDate);
+    }
+    return Array.from(map.entries()).map(([key, arDate]) => ({
+      key,
+      dayLabel: format(arDate, "EEE", { locale: es }),
+      dayNum: format(arDate, "d"),
+      monthLabel: format(arDate, "MMM", { locale: es }),
+    }));
+  }, [sessions]);
+
+  const [selectedDateKey, setSelectedDateKey] = useState<string>(
+    availableDays[0]?.key ?? ""
+  );
+  const [detailSession, setDetailSession] = useState<ExplorerClassCard | null>(
+    null
+  );
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [termsAccepted, setTermsAccepted] = useState(false);
+
+  // Estado de Cupón, Upsells Spa y Método de Pago
+  const [couponInput, setCouponInput] = useState("");
+  const [appliedCoupon, setAppliedCoupon] = useState<{
+    code: string;
+    discountArs: number;
+    label: string;
+  } | null>(null);
+  const [couponFeedback, setCouponFeedback] = useState<string | null>(null);
+  const [addonQtyMap, setAddonQtyMap] = useState<Record<string, number>>({});
+  const [paymentMethod, setPaymentMethod] = useState<
+    "MERCADOPAGO" | "BANK_TRANSFER"
+  >("MERCADOPAGO");
+  const [transferRef, setTransferRef] = useState("");
+
+  const [checkoutMode, setCheckoutMode] = useState<"USE_CREDITS" | "BUY_PACK">(
+    usableCredits > 0 && !initialPackId ? "USE_CREDITS" : "BUY_PACK"
+  );
+  const [toast, setToast] = useState<{
+    type: "ok" | "warn" | "err";
+    text: string;
+  } | null>(null);
+
+  const activePackId =
+    selectedPackId ??
+    packs.find((p) => p.sessionsCount === 8)?.id ??
+    packs[0]?.id ??
+    "";
+  const chosenPackObj = packs.find((p) => p.id === activePackId) ?? packs[0];
+
+  // Si cambia a un pack que no permite transferencia, forzamos MERCADOPAGO
+  useEffect(() => {
+    if (!chosenPackObj?.allowBankTransfer && paymentMethod === "BANK_TRANSFER") {
+      setPaymentMethod("MERCADOPAGO");
+    }
+  }, [chosenPackObj, paymentMethod]);
+
+  const filteredSessions = useMemo(() => {
+    return sessions.filter((s) => {
+      const dateKey = format(toArgentinaTime(s.startsAtIso), "yyyy-MM-dd");
+      if (mode === "COACH") {
+        if (selectedCoach && s.coachSlug !== selectedCoach) return false;
+        return selectedDateKey ? dateKey === selectedDateKey : true;
+      } else {
+        if (
+          selectedDiscipline !== "ALL" &&
+          s.disciplineSlug !== selectedDiscipline
+        ) {
+          return false;
+        }
+        return selectedDateKey ? dateKey === selectedDateKey : true;
+      }
+    });
+  }, [sessions, mode, selectedCoach, selectedDiscipline, selectedDateKey]);
+
+  const cartIds = useMemo(
+    () => new Set(hydrated ? cartItems.map((c) => c.classSessionId) : []),
+    [hydrated, cartItems]
+  );
+
+  // Cálculo de totales en vivo en el Checkout (Pack - Cupón + Extras Spa)
+  const packPriceArs = chosenPackObj?.priceArs ?? 0;
+  const discountArs = appliedCoupon
+    ? Math.min(packPriceArs, appliedCoupon.discountArs)
+    : 0;
+  const addonsTotalArs = addons.reduce((acc, addon) => {
+    const qty = addonQtyMap[addon.id] ?? 0;
+    return acc + addon.priceArs * qty;
+  }, 0);
+  const finalCheckoutTotalArs =
+    Math.max(0, packPriceArs - discountArs) + addonsTotalArs;
+
+  const handleApplyCoupon = async () => {
+    setCouponFeedback(null);
+    if (!couponInput.trim() || !chosenPackObj) return;
+    try {
+      const res = await fetch("/api/checkout/validate-coupon", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: couponInput,
+          subtotalArs: chosenPackObj.priceArs,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAppliedCoupon(null);
+        setCouponFeedback(data.error ?? "Cupón inválido.");
+        return;
+      }
+      setAppliedCoupon({
+        code: data.code,
+        discountArs: data.discountArs,
+        label: data.label,
+      });
+      setCouponFeedback(`¡Aplicado! ${data.label}`);
+    } catch {
+      setCouponFeedback("No se pudo verificar el cupón.");
+    }
+  };
+
+  const updateAddonQty = (addonId: string, delta: number, maxQty: number) => {
+    setAddonQtyMap((prev) => {
+      const current = prev[addonId] ?? 0;
+      const next = Math.max(0, Math.min(maxQty, current + delta));
+      const copy = { ...prev };
+      if (next === 0) delete copy[addonId];
+      else copy[addonId] = next;
+      return copy;
+    });
+  };
+
+  const handleToggleClass = (session: ExplorerClassCard) => {
+    setToast(null);
+    const res = addOrRemoveClass({
+      classSessionId: session.id,
+      disciplineSlug: session.disciplineSlug,
+      disciplineName: session.disciplineName,
+      coachSlug: session.coachSlug,
+      coachName: session.coachName,
+      startsAtIso: session.startsAtIso,
+      endsAtIso: session.endsAtIso,
+      durationMinutes: session.durationMinutes,
+    });
+
+    if (res.action === "OVERLAP_ERROR") {
+      setToast({
+        type: "warn",
+        text: `Ya tenés ${res.conflictWith} en ese mismo horario dentro de tu selección.`,
+      });
+    }
+  };
+
+  const handleJoinWaitlist = (sessionId: string) => {
+    startTransition(async () => {
+      const res = await joinClassWaitlistAction(sessionId);
+      if (!res.ok) {
+        setToast({ type: "err", text: res.error });
+        return;
+      }
+      setToast({
+        type: "ok",
+        text: "Te sumamos a la lista de espera. Si se libera una cama te avisamos automáticamente.",
+      });
+    });
+  };
+
+  const handleConfirmWithExistingPacks = () => {
+    if (!termsAccepted) return;
+    setToast(null);
+
+    startTransition(async () => {
+      const res = await confirmBookingBatchAction({
+        classSessionIds: cartItems.map((i) => i.classSessionId),
+        acceptedTermsVersion: terms.versionNumber,
+      });
+
+      if (!res.ok) {
+        setToast({ type: "err", text: res.error });
+        return;
+      }
+
+      clearClasses();
+      setDrawerOpen(false);
+      router.push(`/mi-cuenta?reservadas=${res.bookedCount}`);
+      router.refresh();
+    });
+  };
+
+  const handleProceedToCheckout = async () => {
+    if (!termsAccepted || !activePackId) return;
+    setToast(null);
+
+    const addonsSelected = Object.entries(addonQtyMap)
+      .filter(([, q]) => q > 0)
+      .map(([addonId, quantity]) => ({ addonId, quantity }));
+
+    startTransition(async () => {
+      try {
+        const res = await fetch("/api/checkout/create-session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            packPlanId: activePackId,
+            cartSessionIds: cartItems.map((c) => c.classSessionId),
+            addonsSelected,
+            couponCode: appliedCoupon?.code ?? (couponInput.trim() || undefined),
+            paymentMethod,
+            transferReference: transferRef.trim() || undefined,
+            acceptedTermsVersion: terms.versionNumber,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (res.status === 401) {
+            router.push("/ingresar?next=/reservar");
+            return;
+          }
+          setToast({
+            type: "err",
+            text: data.error ?? "No se pudo iniciar el checkout.",
+          });
+          return;
+        }
+        window.location.href = data.checkoutUrl;
+      } catch {
+        setToast({ type: "err", text: "Error de conexión al iniciar el pago." });
+      }
+    });
+  };
+
+  const cartCount = hydrated ? cartItems.length : 0;
+
+  return (
+    <div className="space-y-8 pb-28">
+      {!isLiveDb && (
+        <div className="rounded-editorial border border-status-waitlist/35 bg-status-waitlistBg px-4 py-3 text-xs text-ink flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong>Modo Interactivo Local:</strong> Probá sumar clases, agregar un <strong>Extra de Spa</strong> en el checkout, aplicar <code>BIENVENIDA10</code> o <code>RECOLETA15000</code> y ver el voucher generado.
+          </span>
+          <Link href="/mi-cuenta" className="underline font-semibold">
+            Ir a Mi Cuenta ({usableCredits} ses. disponibles) →
+          </Link>
+        </div>
+      )}
+
+      {toast && (
+        <div
+          className={`rounded-editorial border px-4 py-3 text-sm flex items-center justify-between gap-3 ${
+            toast.type === "ok"
+              ? "bg-status-availableBg border-status-available/30 text-status-available"
+              : toast.type === "warn"
+              ? "bg-status-waitlistBg border-status-waitlist/40 text-status-waitlist"
+              : "bg-status-soldoutBg border-status-soldout/40 text-status-soldout"
+          }`}
+        >
+          <span>{toast.text}</span>
+          <button type="button" onClick={() => setToast(null)}>
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* CABECERA Y SELECTOR DE DOBLE MODO */}
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-5">
+        <div className="space-y-2">
+          <p className="text-xs uppercase tracking-[0.2em] text-ink-muted">
+            Agenda en Tiempo Real · Huso Buenos Aires
+          </p>
+          <h1 className="text-3xl sm:text-5xl font-serif">
+            Reservá tus clases de corrido
+          </h1>
+          <p className="text-sm text-ink-muted max-w-xl">
+            Sumá distintos días, horarios y disciplinas a tu selección y confirmalos todos juntos en un solo paso.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 self-start md:self-auto">
+          <div className="inline-flex rounded-pill bg-surface border border-border p-1 shadow-card">
+            <button
+              type="button"
+              onClick={() => setMode("DISCIPLINE")}
+              className={`px-4 py-2 rounded-pill text-xs font-medium transition-colors ${
+                mode === "DISCIPLINE"
+                  ? "bg-ink text-[#F5F4F0]"
+                  : "text-ink-muted hover:text-ink"
+              }`}
+            >
+              Por disciplina
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("COACH")}
+              className={`px-4 py-2 rounded-pill text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
+                mode === "COACH"
+                  ? "bg-ink text-[#F5F4F0]"
+                  : "text-ink-muted hover:text-ink"
+              }`}
+            >
+              <UserCheck className="h-3.5 w-3.5" />
+              Elegí tu Coach
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setDrawerOpen(true)}
+            className="btn-primary !min-h-[40px] !px-4 text-xs gap-2"
+          >
+            <ShoppingBag className="h-3.5 w-3.5" />
+            <span>Checkout ({cartCount})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* FILTRO SEGÚN MODO */}
+      {mode === "DISCIPLINE" ? (
+        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          <button
+            type="button"
+            onClick={() => setSelectedDiscipline("ALL")}
+            className={`px-4 py-2 rounded-pill text-xs font-medium whitespace-nowrap border transition-colors ${
+              selectedDiscipline === "ALL"
+                ? "bg-brand border-brand text-ink"
+                : "bg-surface border-border text-ink-muted hover:text-ink"
+            }`}
+          >
+            Todas las disciplinas
+          </button>
+          {disciplines.map((d) => (
+            <button
+              key={d.id}
+              type="button"
+              onClick={() => setSelectedDiscipline(d.slug)}
+              className={`px-4 py-2 rounded-pill text-xs font-medium whitespace-nowrap border transition-colors ${
+                selectedDiscipline === d.slug
+                  ? "bg-brand border-brand text-ink"
+                  : "bg-surface border-border text-ink-muted hover:text-ink"
+              }`}
+            >
+              {d.name}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {coaches.map((c) => {
+            const active = selectedCoach === c.slug;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => {
+                  setSelectedCoach(c.slug);
+                  setSelectedDateKey("");
+                }}
+                className={`text-left rounded-editorial p-3.5 border transition-all flex items-center gap-3 ${
+                  active
+                    ? "bg-surface border-ink ring-1 ring-ink shadow-card"
+                    : "bg-surface/70 border-border hover:border-ink/40"
+                }`}
+              >
+                <img
+                  src={c.photoUrl}
+                  alt={`Coach ${c.name}`}
+                  className="h-12 w-12 rounded-full object-cover shrink-0 border border-border"
+                />
+                <div className="min-w-0">
+                  <p className="text-[10px] uppercase tracking-wider text-ink-muted">
+                    Coach
+                  </p>
+                  <p className="font-serif text-lg leading-tight truncate text-ink">
+                    {c.name}
+                  </p>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* SELECTOR DE FECHAS */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+        {mode === "COACH" && (
+          <button
+            type="button"
+            onClick={() => setSelectedDateKey("")}
+            className={`px-4 py-2.5 rounded-editorial border text-xs font-medium whitespace-nowrap ${
+              selectedDateKey === ""
+                ? "bg-ink text-[#F5F4F0] border-ink"
+                : "bg-surface border-border text-ink-muted"
+            }`}
+          >
+            Próximos días
+          </button>
+        )}
+        {availableDays.map((day) => {
+          const active = selectedDateKey === day.key;
+          return (
+            <button
+              key={day.key}
+              type="button"
+              onClick={() => setSelectedDateKey(day.key)}
+              className={`min-w-[72px] px-3 py-2.5 rounded-editorial border text-center transition-colors shrink-0 ${
+                active
+                  ? "bg-ink text-[#F5F4F0] border-ink shadow-card"
+                  : "bg-surface text-ink border-border hover:border-ink/40"
+              }`}
+            >
+              <span className="block text-[10px] uppercase tracking-wider opacity-75">
+                {day.dayLabel}
+              </span>
+              <span className="block text-lg font-serif font-semibold leading-tight">
+                {day.dayNum}
+              </span>
+              <span className="block text-[10px] uppercase opacity-70">
+                {day.monthLabel}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* GRILLA DE TURNOS */}
+      {filteredSessions.length === 0 ? (
+        <div className="card-editorial p-10 text-center space-y-2">
+          <p className="font-serif text-2xl text-ink">
+            No hay turnos programados con este filtro
+          </p>
+          <p className="text-xs text-ink-muted">
+            Probá seleccionando otro día o explorando otra disciplina o Coach.
+          </p>
+        </div>
+      ) : (
+        <div className="grid gap-3.5 md:grid-cols-2">
+          {filteredSessions.map((sess) => {
+            const inCart = cartIds.has(sess.id);
+            const isFull = sess.seatsAvailable === 0;
+
+            return (
+              <article
+                key={sess.id}
+                className={`card-editorial p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${
+                  inCart ? "ring-2 ring-ink border-ink bg-[#FAF9F5]" : ""
+                }`}
+              >
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-semibold text-ink text-sm">
+                      {formatTimeAR(sess.startsAtIso)}
+                    </span>
+                    <span className="text-ink-muted capitalize">
+                      · {formatDateAR(sess.startsAtIso, "EEE d MMM")}
+                    </span>
+                    {sess.alreadyBookedByMe ? (
+                      <span className="rounded-pill bg-status-availableBg text-status-available px-2.5 py-0.5 text-[11px] font-semibold">
+                        Ya reservada
+                      </span>
+                    ) : isFull ? (
+                      <span className="rounded-pill bg-status-waitlistBg text-status-waitlist px-2.5 py-0.5 text-[11px] font-semibold">
+                        Completa · Lista de espera ({sess.waitlistCount})
+                      </span>
+                    ) : (
+                      <span className="rounded-pill bg-status-availableBg text-status-available px-2.5 py-0.5 text-[11px] font-medium">
+                        {sess.seatsAvailable}{" "}
+                        {sess.seatsAvailable === 1
+                          ? "última cama"
+                          : "camas disponibles"}
+                      </span>
+                    )}
+                  </div>
+
+                  <h3 className="text-2xl font-serif text-ink">
+                    {sess.disciplineName}
+                  </h3>
+
+                  <div className="flex items-center gap-3 text-xs text-ink-muted">
+                    <span>
+                      Coach:{" "}
+                      <strong className="text-ink font-medium">
+                        {sess.coachName}
+                      </strong>
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="h-3 w-3" />
+                      {sess.durationMinutes} min
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setDetailSession(sess)}
+                      className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-ink"
+                    >
+                      <Info className="h-3 w-3" />
+                      Más info
+                    </button>
+                  </div>
+                </div>
+
+                <div className="shrink-0">
+                  {sess.alreadyBookedByMe ? (
+                    <Link
+                      href="/mi-cuenta"
+                      className="btn-secondary !min-h-[40px] !px-4 text-xs w-full sm:w-auto"
+                    >
+                      Ver en Mi Cuenta
+                    </Link>
+                  ) : isFull ? (
+                    <button
+                      type="button"
+                      disabled={isPending || sess.alreadyWaitlistedByMe}
+                      onClick={() => handleJoinWaitlist(sess.id)}
+                      className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 rounded-pill border border-status-waitlist/50 bg-status-waitlistBg text-status-waitlist text-xs font-semibold w-full sm:w-auto hover:bg-status-waitlist/15 disabled:opacity-60"
+                    >
+                      <BellRing className="h-3.5 w-3.5" />
+                      {sess.alreadyWaitlistedByMe
+                        ? "Alerta activa"
+                        : "Crear alerta / Espera"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleClass(sess)}
+                      className={
+                        inCart
+                          ? "inline-flex items-center justify-center gap-1.5 min-h-[42px] px-5 rounded-pill bg-ink text-[#F5F4F0] text-xs font-medium w-full sm:w-auto"
+                          : "btn-primary !min-h-[42px] !px-5 text-xs gap-1.5 w-full sm:w-auto"
+                      }
+                    >
+                      {inCart ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-brand" />
+                          En tu selección
+                        </>
+                      ) : (
+                        <>
+                          <Plus className="h-3.5 w-3.5" />
+                          Sumar turno
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* BARRA FLOTANTE MULTI-CLASE */}
+      {cartCount > 0 && (
+        <div className="fixed bottom-0 inset-x-0 z-40 bg-ink text-[#F5F4F0] border-t border-ink shadow-floating px-4 py-3.5">
+          <div className="max-w-5xl mx-auto flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <p className="text-xs text-brand font-medium">
+                Reserva multi-clase “de corrido”
+              </p>
+              <p className="text-sm font-medium truncate">
+                Tenés {cartCount}{" "}
+                {cartCount === 1 ? "turno elegido" : "turnos elegidos"} para confirmar juntos
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              className="btn-primary !min-h-[42px] !px-5 text-xs shrink-0"
+            >
+              Revisar y confirmar →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DETALLE DE CLASE */}
+      {detailSession && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-ink/50 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setDetailSession(null)}
+        >
+          <div
+            className="w-full sm:max-w-md rounded-t-2xl sm:rounded-editorial bg-surface border border-border p-6 space-y-4 shadow-floating"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs text-ink-muted capitalize">
+                  {formatDateAR(detailSession.startsAtIso)} ·{" "}
+                  {formatTimeAR(detailSession.startsAtIso)}
+                </p>
+                <h3 className="text-2xl font-serif mt-0.5">
+                  {detailSession.disciplineName}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailSession(null)}
+                className="p-1.5 rounded-full hover:bg-canvas"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 rounded-xl bg-canvas p-3 border border-border">
+              <img
+                src={detailSession.coachPhotoUrl}
+                alt={detailSession.coachName}
+                className="h-11 w-11 rounded-full object-cover"
+              />
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-ink-muted">
+                  Guiada por tu Coach
+                </p>
+                <p className="text-sm font-semibold text-ink">
+                  {detailSession.coachName}
+                </p>
+              </div>
+            </div>
+
+            <p className="text-sm text-ink-muted leading-relaxed">
+              {detailSession.fullDescription}
+            </p>
+
+            <button
+              type="button"
+              onClick={() => setDetailSession(null)}
+              className="btn-secondary w-full"
+            >
+              Cerrar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* DRAWER DE CHECKOUT COMPLETO CON UPSELLS SPA ESTILO PEDIDOSYA + CUPÓN */}
+      {drawerOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex justify-end bg-ink/50 backdrop-blur-sm"
+          onClick={() => setDrawerOpen(false)}
+        >
+          <div
+            className="w-full max-w-xl bg-surface h-full flex flex-col justify-between border-l border-border shadow-floating"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-6 py-4 border-b border-border">
+              <div>
+                <h2 className="text-2xl font-serif">Tu selección y checkout</h2>
+                <p className="text-xs text-ink-muted">
+                  Sesiones disponibles hoy: <strong>{usableCredits}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                className="p-2 rounded-full hover:bg-canvas"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
+              {/* 1. Turnos en carrito */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
+                    Turnos seleccionados ({cartCount})
+                  </h3>
+                  {cartCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearClasses}
+                      className="text-xs text-ink-muted underline hover:text-ink"
+                    >
+                      Vaciar selección
+                    </button>
+                  )}
+                </div>
+
+                {cartCount === 0 ? (
+                  <p className="rounded-xl border border-border bg-canvas/50 p-3.5 text-xs text-ink-muted">
+                    Podés comprar tu pack hoy mismo y elegir los horarios después (en packs de 4 a 16 sesiones los 30 días corren recién desde tu primera reserva).
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {cartItems.map((item) => (
+                      <div
+                        key={item.classSessionId}
+                        className="rounded-xl border border-border bg-canvas/40 px-3.5 py-2.5 flex items-center justify-between gap-3"
+                      >
+                        <div>
+                          <p className="text-sm font-medium text-ink">
+                            {item.disciplineName} ·{" "}
+                            <span className="font-normal text-ink-muted">
+                              Coach {item.coachName}
+                            </span>
+                          </p>
+                          <p className="text-xs text-ink-muted capitalize">
+                            {formatDateAR(item.startsAtIso, "EEEE d MMM")} ·{" "}
+                            {formatTimeAR(item.startsAtIso)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => removeClass(item.classSessionId)}
+                          className="text-status-soldout p-1.5"
+                          aria-label="Quitar turno"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Modalidad: Usar créditos vs Comprar Pack */}
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={cartCount === 0}
+                    onClick={() => setCheckoutMode("USE_CREDITS")}
+                    className={`rounded-xl border p-3 text-left text-xs transition-all disabled:opacity-45 ${
+                      checkoutMode === "USE_CREDITS"
+                        ? "border-ink bg-canvas font-semibold"
+                        : "border-border bg-surface text-ink-muted"
+                    }`}
+                  >
+                    <span className="block text-ink">Usar mi pack actual</span>
+                    <span className="text-[11px] text-ink-muted">
+                      Disponibles: {usableCredits} ses.
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setCheckoutMode("BUY_PACK")}
+                    className={`rounded-xl border p-3 text-left text-xs transition-all ${
+                      checkoutMode === "BUY_PACK"
+                        ? "border-ink bg-canvas font-semibold"
+                        : "border-border bg-surface text-ink-muted"
+                    }`}
+                  >
+                    <span className="block text-ink">Comprar Pack / Clase</span>
+                    <span className="text-[11px] text-ink-muted">
+                      MercadoPago ARS
+                    </span>
+                  </button>
+                </div>
+
+                {checkoutMode === "BUY_PACK" && (
+                  <div className="space-y-5 pt-1">
+                    {/* Selector de Pack */}
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
+                        1. Elegí tu Pack
+                      </span>
+                      <div className="grid gap-2 max-h-48 overflow-y-auto pr-1">
+                        {packs.map((p) => {
+                          const selected = p.id === activePackId;
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedPackId(p.id);
+                                setAppliedCoupon(null);
+                              }}
+                              className={`rounded-xl border px-4 py-2.5 flex items-center justify-between text-left transition-all ${
+                                selected
+                                  ? "border-ink bg-canvas ring-1 ring-ink"
+                                  : "border-border bg-surface hover:border-ink/40"
+                              }`}
+                            >
+                              <div>
+                                <p className="text-sm font-medium text-ink">
+                                  {p.name}
+                                </p>
+                                <p className="text-[11px] text-ink-muted">
+                                  30 días desde{" "}
+                                  {p.activationTrigger === "ON_PURCHASE"
+                                    ? "la compra"
+                                    : "tu 1ra reserva"}
+                                </p>
+                              </div>
+                              <span className="text-sm font-semibold text-ink">
+                                {formatCurrencyARS(p.priceArs)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* BLOQUE UPSELL ESTILO PEDIDOSYA: "SUMÁ ESTO A TU COMPRA" */}
+                    {addons.length > 0 && (
+                      <div className="rounded-editorial border border-brand bg-[#F9F8F3] p-4 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Gift className="h-4 w-4 text-status-waitlist" />
+                            <h4 className="text-sm font-semibold text-ink">
+                              Sumá bienestar a tu compra
+                            </h4>
+                          </div>
+                          <span className="text-[10px] uppercase tracking-wider rounded-pill bg-surface border border-border px-2.5 py-0.5 text-ink-muted">
+                            Alianza Exclusiva
+                          </span>
+                        </div>
+
+                        <div className="space-y-2.5">
+                          {addons.map((addon) => {
+                            const qty = addonQtyMap[addon.id] ?? 0;
+                            return (
+                              <div
+                                key={addon.id}
+                                className={`rounded-xl border p-3 bg-surface flex items-center justify-between gap-3 transition-all ${
+                                  qty > 0
+                                    ? "border-ink ring-1 ring-ink"
+                                    : "border-border"
+                                }`}
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  {addon.imageUrl && (
+                                    <img
+                                      src={addon.imageUrl}
+                                      alt={addon.title}
+                                      className="h-14 w-14 rounded-lg object-cover shrink-0 border border-border"
+                                    />
+                                  )}
+                                  <div className="min-w-0">
+                                    <p className="text-[10px] uppercase tracking-wider text-ink-muted truncate">
+                                      {addon.partnerName}
+                                    </p>
+                                    <p className="text-xs sm:text-sm font-medium text-ink leading-snug">
+                                      {addon.title}
+                                    </p>
+                                    <p className="text-xs font-semibold text-status-available mt-0.5">
+                                      Por +{formatCurrencyARS(addon.priceArs)}
+                                    </p>
+                                  </div>
+                                </div>
+
+                                {qty === 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateAddonQty(
+                                        addon.id,
+                                        1,
+                                        addon.maxQtyPerOrder
+                                      )
+                                    }
+                                    className="rounded-pill bg-brand hover:bg-brand-hover px-3.5 py-1.5 text-xs font-semibold text-ink shrink-0 transition-colors"
+                                  >
+                                    + Sumar
+                                  </button>
+                                ) : (
+                                  <div className="inline-flex items-center gap-2 rounded-pill border border-ink bg-canvas px-2 py-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateAddonQty(
+                                          addon.id,
+                                          -1,
+                                          addon.maxQtyPerOrder
+                                        )
+                                      }
+                                      className="p-0.5 text-ink"
+                                    >
+                                      <Minus className="h-3.5 w-3.5" />
+                                    </button>
+                                    <span className="text-xs font-semibold w-4 text-center">
+                                      {qty}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateAddonQty(
+                                          addon.id,
+                                          1,
+                                          addon.maxQtyPerOrder
+                                        )
+                                      }
+                                      className="p-0.5 text-ink"
+                                    >
+                                      <Plus className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Cupón de descuento con validación instantánea */}
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] uppercase tracking-wider text-ink-muted font-medium flex items-center gap-1">
+                        <Tag className="h-3 w-3" />
+                        Código de descuento (opcional)
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          value={couponInput}
+                          onChange={(e) => setCouponInput(e.target.value)}
+                          placeholder="Ej. BIENVENIDA10"
+                          className="flex-1 rounded-xl border border-border bg-canvas/50 px-3.5 py-2 text-xs uppercase"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleApplyCoupon}
+                          className="btn-secondary !min-h-[36px] !px-4 !py-1.5 text-xs"
+                        >
+                          Aplicar
+                        </button>
+                      </div>
+                      {couponFeedback && (
+                        <p className="text-[11px] text-status-available font-medium">
+                          {couponFeedback}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Opción secundaria de transferencia SOLO si la dueña la activó en este pack */}
+                    {chosenPackObj?.allowBankTransfer && (
+                      <div className="rounded-xl border border-border bg-canvas/40 p-3.5 space-y-2.5">
+                        <p className="text-xs font-semibold text-ink">
+                          Medio de pago habilitado para este pack
+                        </p>
+                        <div className="grid grid-cols-2 gap-2 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => setPaymentMethod("MERCADOPAGO")}
+                            className={`rounded-lg border p-2 font-medium ${
+                              paymentMethod === "MERCADOPAGO"
+                                ? "border-ink bg-surface"
+                                : "border-border text-ink-muted"
+                            }`}
+                          >
+                            MercadoPago (Acreditación inmediata)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPaymentMethod("BANK_TRANSFER")}
+                            className={`rounded-lg border p-2 font-medium ${
+                              paymentMethod === "BANK_TRANSFER"
+                                ? "border-ink bg-surface"
+                                : "border-border text-ink-muted"
+                            }`}
+                          >
+                            Transferencia (Con revisión)
+                          </button>
+                        </div>
+                        {paymentMethod === "BANK_TRANSFER" && (
+                          <input
+                            required
+                            value={transferRef}
+                            onChange={(e) => setTransferRef(e.target.value)}
+                            placeholder="Pegá nro. de comprobante o link al recibo (Alias: PILATES.CLUB.CABA)"
+                            className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-xs"
+                          />
+                        )}
+                      </div>
+                    )}
+
+                    {/* Desglose transparente antes de pagar */}
+                    <div className="rounded-xl bg-canvas/70 border border-border p-3.5 space-y-1.5 text-xs">
+                      <div className="flex justify-between">
+                        <span className="text-ink-muted">{chosenPackObj?.name}</span>
+                        <span>{formatCurrencyARS(packPriceArs)}</span>
+                      </div>
+                      {discountArs > 0 && (
+                        <div className="flex justify-between text-status-available font-medium">
+                          <span>Descuento ({appliedCoupon?.code})</span>
+                          <span>-{formatCurrencyARS(discountArs)}</span>
+                        </div>
+                      )}
+                      {addonsTotalArs > 0 && (
+                        <div className="flex justify-between text-ink">
+                          <span>Extras Alianza Bienestar</span>
+                          <span>+{formatCurrencyARS(addonsTotalArs)}</span>
+                        </div>
+                      )}
+                      <div className="flex justify-between pt-2 border-t border-border text-sm font-semibold text-ink">
+                        <span>Total a abonar</span>
+                        <span>{formatCurrencyARS(finalCheckoutTotalArs)}</span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Aceptación obligatoria de Términos y Condiciones */}
+              <TermsAcceptanceCheckbox
+                versionNumber={terms.versionNumber}
+                title={terms.title}
+                contentMarkdown={terms.contentMarkdown}
+                checked={termsAccepted}
+                onCheckedChange={setTermsAccepted}
+              />
+            </div>
+
+            <div className="p-6 border-t border-border bg-canvas/60 space-y-2.5">
+              {!isAuthenticated && isLiveDb ? (
+                <Link
+                  href="/ingresar?next=/reservar"
+                  className="btn-primary w-full text-center"
+                >
+                  Ingresá con tu email para finalizar
+                </Link>
+              ) : checkoutMode === "USE_CREDITS" ? (
+                <button
+                  type="button"
+                  disabled={
+                    isPending ||
+                    !termsAccepted ||
+                    cartCount === 0 ||
+                    usableCredits < cartCount
+                  }
+                  onClick={handleConfirmWithExistingPacks}
+                  className="btn-primary w-full"
+                >
+                  {isPending
+                    ? "Confirmando tus reformers..."
+                    : usableCredits < cartCount
+                    ? `Te faltan ${cartCount - usableCredits} sesiones (elegí Comprar Pack)`
+                    : `Confirmar ${cartCount} ${
+                        cartCount === 1 ? "reserva" : "reservas"
+                      } con mi pack`}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={
+                    isPending ||
+                    !termsAccepted ||
+                    !chosenPackObj ||
+                    (paymentMethod === "BANK_TRANSFER" && !transferRef.trim())
+                  }
+                  onClick={handleProceedToCheckout}
+                  className="btn-primary w-full gap-2"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  {isPending
+                    ? "Generando orden segura..."
+                    : paymentMethod === "BANK_TRANSFER"
+                    ? `Informar transferencia (${formatCurrencyARS(
+                        finalCheckoutTotalArs
+                      )})`
+                    : `Pagar ${formatCurrencyARS(
+                        finalCheckoutTotalArs
+                      )} en MercadoPago`}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,43 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  html {
+    background-color: #F5F4F0;
+    color: #262523;
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    @apply bg-canvas text-ink font-sans antialiased selection:bg-brand/40 selection:text-ink;
+  }
+
+  h1, h2, h3, .font-editorial {
+    @apply font-serif tracking-tight text-ink;
+  }
+}
+
+@layer components {
+  .btn-primary {
+    @apply inline-flex items-center justify-center min-h-[46px] px-6 py-3 rounded-pill
+           bg-brand text-ink font-medium text-sm tracking-wide transition-colors duration-200
+           hover:bg-brand-hover active:scale-[0.99] disabled:opacity-45 disabled:pointer-events-none;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center min-h-[46px] px-6 py-3 rounded-pill
+           bg-surface text-ink border border-border font-medium text-sm tracking-wide
+           transition-colors duration-200 hover:border-ink/30 active:scale-[0.99]
+           disabled:opacity-45 disabled:pointer-events-none;
+  }
+
+  .card-editorial {
+    @apply bg-surface border border-border rounded-editorial shadow-card;
+  }
+}
