@@ -191,11 +191,33 @@ export async function activateOrRenewFixedSubscriptionTx(
 
   if (!sub) throw new Error("Suscripción fija no encontrada.");
 
+  const [existingCycle] = await tx
+    .select()
+    .from(subscriptionBillingCycles)
+    .where(eq(subscriptionBillingCycles.mpPaymentId, params.mpPaymentId))
+    .limit(1)
+    .for("update");
+
   const [plan] = await tx
     .select()
     .from(packPlans)
     .where(eq(packPlans.id, sub.packPlanId));
   if (!plan) throw new Error("Plan asociado no encontrado.");
+
+  // Un mismo cobro autorizado puede generar más de una notificación de Mercado Pago.
+  // El ID del pago se usa como clave de idempotencia para no acreditar dos ciclos.
+  if (existingCycle) {
+    return {
+      subscriptionId: sub.id,
+      userId: sub.userId,
+      packName: plan.name,
+      sessionsCount: plan.sessionsCount,
+      cycleNumber: existingCycle.cycleNumber,
+      newEndUtc: existingCycle.servicePeriodEnd,
+      nextBillingUtc: sub.nextBillingDate ?? existingCycle.servicePeriodEnd,
+      alreadyProcessed: true as const,
+    };
+  }
 
   const slotsRows = await tx
     .select({ weeklyScheduleId: fixedSubscriptionSlots.weeklyScheduleId })

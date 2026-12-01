@@ -8,11 +8,15 @@ import {
 export async function GET(request: Request) {
   const authHeader = request.headers.get("authorization");
   const expectedSecret = process.env.CRON_SECRET;
+  const cronSecretIsStrong =
+    Boolean(expectedSecret) &&
+    (expectedSecret?.length ?? 0) >= 32 &&
+    expectedSecret !== "pc_cron_secret_change_in_prod" &&
+    !expectedSecret?.toLowerCase().includes("replace_");
 
   if (
     process.env.NODE_ENV === "production" &&
-    expectedSecret &&
-    authHeader !== `Bearer ${expectedSecret}`
+    (!cronSecretIsStrong || authHeader !== `Bearer ${expectedSecret}`)
   ) {
     return NextResponse.json({ error: "Unauthorized cron trigger" }, { status: 401 });
   }

@@ -13,6 +13,8 @@ import {
   orderItems,
   orders,
   packPlans,
+  users,
+  weeklySchedules,
 } from "@/db/schema";
 import { FALLBACK_PACK_PLANS } from "@/lib/fallback-data";
 import {
@@ -60,6 +62,25 @@ export async function POST(request: Request) {
     const body = await request.json();
     const parsed = createCheckoutSchema.parse(body);
     const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
+
+    if (
+      new Set(parsed.cartSessionIds).size !== parsed.cartSessionIds.length ||
+      new Set(parsed.fixedSlotIds).size !== parsed.fixedSlotIds.length ||
+      new Set(parsed.addonsSelected.map((item) => item.addonId)).size !==
+        parsed.addonsSelected.length
+    ) {
+      return NextResponse.json(
+        { error: "La selección contiene elementos duplicados. Revisala e intentá nuevamente." },
+        { status: 400 }
+      );
+    }
+
+    if (process.env.NODE_ENV === "production" && !isDatabaseConfigured()) {
+      return NextResponse.json(
+        { error: "El checkout productivo no está disponible: falta configurar la base de datos." },
+        { status: 503 }
+      );
+    }
 
     // =========================================================================
     // MODO DEMO LOCAL (SIN SUPABASE CONFIGURADO AÚN)
@@ -141,6 +162,18 @@ export async function POST(request: Request) {
     // =========================================================================
     // MODO PRODUCTIVO POSTGRESQL TRANSACCIONAL
     // =========================================================================
+    if (
+      process.env.NODE_ENV === "production" &&
+      parsed.paymentMethod === "MERCADOPAGO" &&
+      (!hasRealMercadoPagoToken() ||
+        !(process.env.MP_ACCESS_TOKEN ?? "").startsWith("APP_USR-"))
+    ) {
+      return NextResponse.json(
+        { error: "Mercado Pago no está configurado para recibir pagos. Contactá al estudio." },
+        { status: 503 }
+      );
+    }
+
     const supabase = await createSupabaseServerClient();
     const {
       data: { user },
@@ -157,6 +190,13 @@ export async function POST(request: Request) {
 
     const checkoutTx = await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT public.release_expired_booking_holds()`);
+
+      // Serializa checkouts y reservas simultáneas de la misma alumna.
+      await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, user.id))
+        .for("update");
 
       const [plan] = await tx
         .select()
@@ -180,15 +220,51 @@ export async function POST(request: Request) {
             "Los horarios fijos requieren obligatoriamente adhesión a débito automático con MercadoPago."
           );
         }
-        if (
-          plan.fixedWeeklySlots &&
-          parsed.fixedSlotIds.length !== plan.fixedWeeklySlots
-        ) {
+        const requiredFixedSlots = plan.fixedWeeklySlots ?? 1;
+        if (parsed.fixedSlotIds.length !== requiredFixedSlots) {
           throw new Error(
-            `Para el ${plan.name} debés elegir exactamente ${plan.fixedWeeklySlots} ${
-              plan.fixedWeeklySlots === 1 ? "horario fijo semanal" : "horarios fijos semanales"
+            `Para el ${plan.name} debés elegir exactamente ${requiredFixedSlots} ${
+              requiredFixedSlots === 1 ? "horario fijo semanal" : "horarios fijos semanales"
             }.`
           );
+        }
+
+        const validFixedSchedules = await tx
+          .select({
+            id: weeklySchedules.id,
+            dayOfWeek: weeklySchedules.dayOfWeek,
+            startTime: weeklySchedules.startTime,
+            durationMinutes: weeklySchedules.durationMinutes,
+          })
+          .from(weeklySchedules)
+          .where(
+            and(
+              inArray(weeklySchedules.id, parsed.fixedSlotIds),
+              eq(weeklySchedules.isActive, true),
+              eq(weeklySchedules.allowsFixedSlot, true)
+            )
+          )
+          .for("update");
+
+        if (validFixedSchedules.length !== parsed.fixedSlotIds.length) {
+          throw new Error(
+            "Uno o más horarios elegidos ya no están disponibles para una suscripción fija."
+          );
+        }
+
+        const fixedSlotsByDay = new Map<number, Array<{ start: number; end: number }>>();
+        for (const slot of validFixedSchedules) {
+          const [hours, minutes] = slot.startTime.split(":").map(Number);
+          const start = hours * 60 + minutes;
+          const end = start + slot.durationMinutes;
+          const daySlots = fixedSlotsByDay.get(slot.dayOfWeek) ?? [];
+          if (daySlots.some((existing) => start < existing.end && end > existing.start)) {
+            throw new Error(
+              "Elegiste dos horarios fijos que se superponen en el mismo día."
+            );
+          }
+          daySlots.push({ start, end });
+          fixedSlotsByDay.set(slot.dayOfWeek, daySlots);
         }
       }
 
@@ -198,6 +274,15 @@ export async function POST(request: Request) {
       ) {
         throw new Error(
           "Este pack se abona exclusivamente de forma automática por MercadoPago."
+        );
+      }
+
+      if (
+        parsed.paymentMethod === "BANK_TRANSFER" &&
+        parsed.cartSessionIds.length > 0
+      ) {
+        throw new Error(
+          "Para reservar turnos en este checkout necesitás pagar con Mercado Pago. También podés comprar el pack por transferencia y reservar las clases luego de acreditado."
         );
       }
 
@@ -227,8 +312,15 @@ export async function POST(request: Request) {
           .for("update");
 
         if (!coupon) throw new Error("El código promocional no es válido.");
-        if (coupon.validUntil && coupon.validUntil < new Date()) {
+        const nowForCoupon = new Date();
+        if (coupon.validFrom > nowForCoupon) {
+          throw new Error("El código promocional todavía no está vigente.");
+        }
+        if (coupon.validUntil && coupon.validUntil < nowForCoupon) {
           throw new Error("El código promocional ya venció.");
+        }
+        if (!["PACKS", "ALL"].includes(coupon.appliesTo)) {
+          throw new Error("Este cupón no se puede aplicar a la compra seleccionada.");
         }
         if (coupon.maxUsesTotal && coupon.usesCount >= coupon.maxUsesTotal) {
           throw new Error("El código promocional agotó sus usos.");
@@ -270,13 +362,23 @@ export async function POST(request: Request) {
             )
           );
 
+        if (dbAddons.length !== addonIds.length) {
+          throw new Error("Uno o más extras ya no están disponibles.");
+        }
+
         const addonMap = new Map(dbAddons.map((a) => [a.id, a]));
         for (const reqAddon of parsed.addonsSelected) {
           const found = addonMap.get(reqAddon.addonId);
-          if (!found) continue;
-          const qty = Math.min(reqAddon.quantity, found.maxQtyPerOrder);
-          addonsTotalArs += found.priceArs * qty;
-          verifiedAddons.push({ addon: found, quantity: qty });
+          if (!found) {
+            throw new Error("Uno o más extras ya no están disponibles.");
+          }
+          if (reqAddon.quantity > found.maxQtyPerOrder) {
+            throw new Error(
+              `El extra "${found.title}" permite un máximo de ${found.maxQtyPerOrder} unidades por compra.`
+            );
+          }
+          addonsTotalArs += found.priceArs * reqAddon.quantity;
+          verifiedAddons.push({ addon: found, quantity: reqAddon.quantity });
         }
       }
 
@@ -377,20 +479,93 @@ export async function POST(request: Request) {
         });
       }
 
-      // Bloqueo temporal (10 min) de turnos en carrito
-      const uniqueSortedSessionIds = Array.from(
-        new Set(parsed.cartSessionIds)
-      ).sort();
-      if (
-        uniqueSortedSessionIds.length > 0 &&
-        parsed.paymentMethod === "MERCADOPAGO"
-      ) {
+      // Bloqueo temporal (10 min) de turnos en carrito.
+      const uniqueSortedSessionIds = [...parsed.cartSessionIds].sort();
+      if (uniqueSortedSessionIds.length > 0) {
         const lockedSessions = await tx
           .select()
           .from(classSessions)
           .where(inArray(classSessions.id, uniqueSortedSessionIds))
           .orderBy(asc(classSessions.id))
           .for("update");
+
+        if (lockedSessions.length !== uniqueSortedSessionIds.length) {
+          throw new Error("Uno o más turnos seleccionados ya no existen en la agenda.");
+        }
+
+        const now = new Date();
+        for (const sess of lockedSessions) {
+          if (sess.status !== "SCHEDULED") {
+            throw new Error("Uno de los turnos seleccionados ya no está disponible.");
+          }
+          if (sess.startsAt <= now) {
+            throw new Error("No podés reservar una clase que ya comenzó.");
+          }
+          if (sess.seatsOccupied >= sess.capacityTotal) {
+            throw new Error(
+              "Se acaba de ocupar la última cama en uno de los turnos elegidos."
+            );
+          }
+        }
+
+        const activeStatuses = [
+          "PENDING_PAYMENT_HOLD",
+          "FIXED_SLOT_RESERVED",
+          "CONFIRMED",
+        ] as const;
+        const existingSelectedBookings = await tx
+          .select({ classSessionId: bookings.classSessionId })
+          .from(bookings)
+          .where(
+            and(
+              eq(bookings.userId, user.id),
+              inArray(bookings.classSessionId, uniqueSortedSessionIds),
+              inArray(bookings.status, [...activeStatuses])
+            )
+          );
+
+        if (existingSelectedBookings.length > 0) {
+          throw new Error("Ya tenés una reserva activa en uno de los turnos elegidos.");
+        }
+
+        const existingUpcomingBookings = await tx
+          .select({
+            startsAt: classSessions.startsAt,
+            endsAt: classSessions.endsAt,
+          })
+          .from(bookings)
+          .innerJoin(
+            classSessions,
+            eq(bookings.classSessionId, classSessions.id)
+          )
+          .where(
+            and(
+              eq(bookings.userId, user.id),
+              inArray(bookings.status, [...activeStatuses])
+            )
+          );
+
+        const allSelectedSessions = [...lockedSessions].sort(
+          (a, b) => a.startsAt.getTime() - b.startsAt.getTime()
+        );
+        for (let index = 1; index < allSelectedSessions.length; index++) {
+          const previous = allSelectedSessions[index - 1];
+          const current = allSelectedSessions[index];
+          if (current.startsAt < previous.endsAt) {
+            throw new Error("Seleccionaste dos clases que se superponen en el horario.");
+          }
+        }
+
+        for (const selected of allSelectedSessions) {
+          const overlapsExisting = existingUpcomingBookings.some(
+            (booked) =>
+              booked.startsAt < selected.endsAt &&
+              booked.endsAt > selected.startsAt
+          );
+          if (overlapsExisting) {
+            throw new Error("Uno de los turnos se superpone con otra reserva activa de tu cuenta.");
+          }
+        }
 
         const holdExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
         const batchId = crypto.randomUUID();
@@ -406,12 +581,6 @@ export async function POST(request: Request) {
         });
 
         for (const sess of lockedSessions) {
-          if (sess.seatsOccupied >= sess.capacityTotal) {
-            throw new Error(
-              "Se acaba de ocupar la última cama en uno de los turnos elegidos."
-            );
-          }
-
           await tx.insert(bookings).values({
             batchId,
             userId: user.id,
@@ -534,7 +703,7 @@ export async function POST(request: Request) {
 }
 
 export async function PUT(request: Request) {
-  if (process.env.NODE_ENV === "production" && hasRealMercadoPagoToken()) {
+  if (process.env.NODE_ENV === "production") {
     return NextResponse.json(
       { error: "Simulador deshabilitado en producción." },
       { status: 403 }
