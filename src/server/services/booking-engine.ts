@@ -153,6 +153,14 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
   const txResult = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT public.release_expired_booking_holds()`);
 
+    // Serializa reservas concurrentes de una misma alumna, incluso cuando
+    // los turnos seleccionados son sesiones distintas que podrían superponerse.
+    await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.id, params.userId))
+      .for("update");
+
     const lockedSessions = await tx
       .select()
       .from(classSessions)
