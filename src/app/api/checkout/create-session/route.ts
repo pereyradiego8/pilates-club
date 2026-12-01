@@ -164,7 +164,8 @@ export async function POST(request: Request) {
     if (
       process.env.NODE_ENV === "production" &&
       parsed.paymentMethod === "MERCADOPAGO" &&
-      !hasRealMercadoPagoToken()
+      (!hasRealMercadoPagoToken() ||
+        !(process.env.MP_ACCESS_TOKEN ?? "").startsWith("APP_USR-"))
     ) {
       return NextResponse.json(
         { error: "Mercado Pago no está configurado para recibir pagos. Contactá al estudio." },
