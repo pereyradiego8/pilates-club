@@ -620,7 +620,10 @@ export async function POST(request: Request) {
     if (hasRealMercadoPagoToken()) {
       // Si es Horario Fijo sin extras/carrito puntual, podemos enviar directo al mandato Preapproval,
       // o cobrar Ciclo 1 + crear mandato programado a -10 días.
-      if (checkoutTx.createdSubscriptionId) {
+      if (
+        checkoutTx.createdSubscriptionId &&
+        checkoutTx.verifiedAddons.length === 0
+      ) {
         const cycle1End = computePackExpirationUtc(new Date(), 30);
         const nowAR = toArgentinaTime(new Date());
         const nextWin = computeNextFixedSubscriptionWindow({
