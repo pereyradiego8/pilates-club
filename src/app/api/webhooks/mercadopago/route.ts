@@ -16,7 +16,7 @@ import { fulfillApprovedOrderTransaction } from "@/server/services/booking-engin
 import { activateOrRenewFixedSubscriptionTx } from "@/server/services/fixed-subscriptions-engine";
 import { sendPackPurchaseWithSixHourPolicy } from "@/server/services/notifications";
 
-const STALE_PROCESSING_WINDOW_MS = 5 * 60 * 1000;
+const STALE_PROCESSING_WINDOW_MS = 10 * 60 * 1000;
 
 export async function POST(request: Request) {
   let claimedWebhookEventId: string | null = null;
@@ -128,9 +128,11 @@ export async function POST(request: Request) {
         .returning({ id: webhookEvents.id });
 
       if (reclaimedEvent.length === 0) {
+        // Un 5xx hace que el proveedor pueda reintentar si el worker anterior
+        // quedó interrumpido mientras el evento seguía en PROCESSING.
         return NextResponse.json(
           { received: true, processing: true },
-          { status: 202 }
+          { status: 503 }
         );
       }
 
