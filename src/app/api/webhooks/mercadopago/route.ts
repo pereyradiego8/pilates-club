@@ -99,44 +99,92 @@ export async function POST(request: Request) {
       }
 
       if (existingEvent.status === "PROCESSED") {
-        return NextResponse.json({ duplicate: true }, { status: 200 });
-      }
+        // Antes de esta corrección los eventos se marcaban PROCESSED antes
+        // de acreditar la orden. Recupera esos casos si MP confirma el pago
+        // pero la orden local todavía figura pendiente.
+        let needsLegacyRecovery = false;
+        if (topic === "payment") {
+          const previousPayment = await fetchMpPaymentById(dataId);
+          if (
+            previousPayment.status === "approved" &&
+            previousPayment.external_reference
+          ) {
+            const [relatedOrder] = await db
+              .select({ paymentStatus: orders.paymentStatus })
+              .from(orders)
+              .where(eq(orders.id, previousPayment.external_reference))
+              .limit(1);
+            needsLegacyRecovery =
+              Boolean(relatedOrder) && relatedOrder.paymentStatus !== "APPROVED";
+          }
+        }
 
-      // Recupera eventos fallidos o procesos abandonados hace más de cinco minutos.
-      // La condición se aplica en un UPDATE atómico para evitar dos workers a la vez.
-      const reclaimedEvent = await db
-        .update(webhookEvents)
-        .set({
-          status: "PROCESSING",
-          signatureValid,
-          payload: rawBody,
-          errorMessage: null,
-          processedAt: now,
-        })
-        .where(
-          and(
-            eq(webhookEvents.id, existingEvent.id),
-            or(
-              eq(webhookEvents.status, "FAILED"),
-              and(
-                eq(webhookEvents.status, "PROCESSING"),
-                lt(webhookEvents.processedAt, staleBefore)
+        if (!needsLegacyRecovery) {
+          return NextResponse.json({ duplicate: true }, { status: 200 });
+        }
+
+        const reopenedEvent = await db
+          .update(webhookEvents)
+          .set({
+            status: "PROCESSING",
+            signatureValid,
+            payload: rawBody,
+            errorMessage: null,
+            processedAt: now,
+          })
+          .where(
+            and(
+              eq(webhookEvents.id, existingEvent.id),
+              eq(webhookEvents.status, "PROCESSED")
+            )
+          )
+          .returning({ id: webhookEvents.id });
+
+        if (reopenedEvent.length === 0) {
+          return NextResponse.json(
+            { received: true, processing: true },
+            { status: 503 }
+          );
+        }
+
+        claimedWebhookEventId = reopenedEvent[0].id;
+      } else {
+        // Recupera eventos fallidos o procesos abandonados hace más de diez minutos.
+        // La condición se aplica en un UPDATE atómico para evitar dos workers a la vez.
+        const reclaimedEvent = await db
+          .update(webhookEvents)
+          .set({
+            status: "PROCESSING",
+            signatureValid,
+            payload: rawBody,
+            errorMessage: null,
+            processedAt: now,
+          })
+          .where(
+            and(
+              eq(webhookEvents.id, existingEvent.id),
+              or(
+                eq(webhookEvents.status, "FAILED"),
+                and(
+                  eq(webhookEvents.status, "PROCESSING"),
+                  lt(webhookEvents.processedAt, staleBefore)
+                )
               )
             )
           )
-        )
-        .returning({ id: webhookEvents.id });
+          .returning({ id: webhookEvents.id });
 
-      if (reclaimedEvent.length === 0) {
-        // Un 5xx hace que el proveedor pueda reintentar si el worker anterior
-        // quedó interrumpido mientras el evento seguía en PROCESSING.
-        return NextResponse.json(
-          { received: true, processing: true },
-          { status: 503 }
-        );
+        if (reclaimedEvent.length === 0) {
+          // Un 5xx hace que el proveedor pueda reintentar si el worker anterior
+          // quedó interrumpido mientras el evento seguía en PROCESSING.
+          return NextResponse.json(
+            { received: true, processing: true },
+            { status: 503 }
+          );
+        }
+
+        claimedWebhookEventId = reclaimedEvent[0].id;
       }
-
-      claimedWebhookEventId = reclaimedEvent[0].id;
     }
 
     // 1. Pago de Orden Checkout Pro (Packs, Clases, Extras y Ciclo 1).
