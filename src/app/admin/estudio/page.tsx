@@ -13,3 +13,5 @@ export default async function AdminEstudioPage() {
     />
   );
 }
+
+export const dynamic = "force-dynamic";

@@ -13,3 +13,5 @@ export default async function AdminTerminosPage() {
     />
   );
 }
+
+export const dynamic = "force-dynamic";

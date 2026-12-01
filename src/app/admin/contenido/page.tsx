@@ -15,3 +15,5 @@ export default async function AdminContenidoPage() {
     />
   );
 }
+
+export const dynamic = "force-dynamic";

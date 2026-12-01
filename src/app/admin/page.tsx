@@ -81,3 +81,5 @@ export default async function AdminOverviewPage() {
     </div>
   );
 }
+
+export const dynamic = "force-dynamic";
