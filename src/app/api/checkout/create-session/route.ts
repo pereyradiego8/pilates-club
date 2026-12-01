@@ -13,6 +13,7 @@ import {
   orderItems,
   orders,
   packPlans,
+  users,
   weeklySchedules,
 } from "@/db/schema";
 import { FALLBACK_PACK_PLANS } from "@/lib/fallback-data";
@@ -190,6 +191,13 @@ export async function POST(request: Request) {
     const checkoutTx = await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT public.release_expired_booking_holds()`);
 
+      // Serializa checkouts y reservas simultáneas de la misma alumna.
+      await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, user.id))
+        .for("update");
+
       const [plan] = await tx
         .select()
         .from(packPlans)
@@ -222,7 +230,12 @@ export async function POST(request: Request) {
         }
 
         const validFixedSchedules = await tx
-          .select({ id: weeklySchedules.id })
+          .select({
+            id: weeklySchedules.id,
+            dayOfWeek: weeklySchedules.dayOfWeek,
+            startTime: weeklySchedules.startTime,
+            durationMinutes: weeklySchedules.durationMinutes,
+          })
           .from(weeklySchedules)
           .where(
             and(
@@ -237,6 +250,21 @@ export async function POST(request: Request) {
           throw new Error(
             "Uno o más horarios elegidos ya no están disponibles para una suscripción fija."
           );
+        }
+
+        const fixedSlotsByDay = new Map<number, Array<{ start: number; end: number }>>();
+        for (const slot of validFixedSchedules) {
+          const [hours, minutes] = slot.startTime.split(":").map(Number);
+          const start = hours * 60 + minutes;
+          const end = start + slot.durationMinutes;
+          const daySlots = fixedSlotsByDay.get(slot.dayOfWeek) ?? [];
+          if (daySlots.some((existing) => start < existing.end && end > existing.start)) {
+            throw new Error(
+              "Elegiste dos horarios fijos que se superponen en el mismo día."
+            );
+          }
+          daySlots.push({ start, end });
+          fixedSlotsByDay.set(slot.dayOfWeek, daySlots);
         }
       }
 
