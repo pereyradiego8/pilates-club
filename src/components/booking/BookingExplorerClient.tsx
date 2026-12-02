@@ -58,6 +58,7 @@ interface BookingExplorerClientProps {
   initialPackId: string | null;
   resumeId: string | null;
   isLiveDb: boolean;
+  allowDemo: boolean;
   isAuthenticated: boolean;
   usableCredits: number;
   disciplines: Array<{ id: string; slug: string; name: string }>;
@@ -95,6 +96,7 @@ export function BookingExplorerClient({
   initialPackId,
   resumeId,
   isLiveDb,
+  allowDemo,
   isAuthenticated,
   usableCredits,
   disciplines,
@@ -649,7 +651,7 @@ export function BookingExplorerClient({
           </p>
           <p className="text-xs text-ink-muted">
             {sessions.length ? "Probá con otro día, disciplina o Coach." :
-              <Link className="btn-secondary" href="/reservar?demo=1">Ver agenda de ejemplo</Link>}
+              allowDemo && <Link className="btn-secondary" href="/reservar?demo=1">Ver agenda de ejemplo</Link>}
           </p>
         </div>
       ) : (

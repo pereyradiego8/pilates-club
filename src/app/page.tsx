@@ -1,3 +1,4 @@
+import { isStaging } from "@/lib/integration-env";
 import Link from "next/link";
 import { CoachesSection } from "@/components/home/CoachesSection";
 import { DisciplinesCatalog } from "@/components/home/DisciplinesCatalog";
@@ -10,7 +11,7 @@ import { Navbar } from "@/components/home/Navbar";
 import { PacksSection } from "@/components/home/PacksSection";
 import { getPublicSiteData } from "@/server/queries/public-site";
 
-export const revalidate = 60;
+export const dynamic = "force-dynamic";
 
 export default async function HomeEditorialPage() {
   const data = await getPublicSiteData();
@@ -21,7 +22,7 @@ export default async function HomeEditorialPage() {
 
       <main className="flex-1">
         <HeroSection content={data.hero} singleClass={data.packs.find((pack) => pack.sessionsCount === 1)} />
-        <PacksSection packs={data.packs} preview={!data.isLiveDb && process.env.NODE_ENV === "production"} />
+        <PacksSection packs={data.packs} preview={!data.isLiveDb && isStaging()} />
         <DisciplinesCatalog disciplines={data.disciplines} />
         <CoachesSection coaches={data.coaches} />
         <EventsSection events={data.events} whatsappLink={data.contactFooter.whatsappLink} isDemo={!data.isLiveDb} />

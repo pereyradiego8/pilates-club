@@ -1,3 +1,4 @@
+import { canShowCatalogFixtures } from "@/lib/integration-env";
 import { couponUsage } from "@/server/services/coupon-usage";
 import { NextResponse } from "next/server";
 import { and, eq } from "drizzle-orm";
@@ -20,6 +21,9 @@ export async function POST(request: Request) {
       { error: "Revisá el código y el pack elegido." },
       { status: 400 },
     );
+  if (!isDatabaseConfigured() && !canShowCatalogFixtures()) {
+    return NextResponse.json({ error: "Catálogo temporalmente no disponible." }, { status: 503 });
+  }
   const code = input.data.code.toUpperCase();
   const coupon = isDatabaseConfigured()
     ? (

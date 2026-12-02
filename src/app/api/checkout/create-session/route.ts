@@ -1,4 +1,4 @@
-import { integrationMode, isStaging, providerSetting } from "@/lib/integration-env";
+import { canShowCatalogFixtures, integrationMode, isStaging, providerSetting } from "@/lib/integration-env";
 import { releaseExpiredCheckoutHolds } from "@/server/services/checkout-holds";
 import { assertCouponCapacity, couponUsage } from "@/server/services/coupon-usage";
 import { NextResponse } from "next/server";
@@ -106,7 +106,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Mercado Pago no está configurado para recibir pagos." }, { status: 503 });
     }
 
-    if ((isStaging() || process.env.NODE_ENV === "production") && !isDatabaseConfigured()) {
+    if ((!canShowCatalogFixtures() || isStaging()) && !isDatabaseConfigured()) {
       return NextResponse.json(
         { error: "El checkout productivo no está disponible: falta configurar la base de datos." },
         { status: 503 }
@@ -692,7 +692,7 @@ export async function POST(request: Request) {
 }
 
 export async function PUT(request: Request) {
-  if (integrationMode("MP") !== "mock" || (isStaging() && !isDatabaseConfigured())) {
+  if (integrationMode("MP") !== "mock" || (!isDatabaseConfigured() && (isStaging() || !canShowCatalogFixtures()))) {
     return NextResponse.json(
       { error: "Simulador deshabilitado en producción." },
       { status: 403 }

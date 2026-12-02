@@ -1,3 +1,4 @@
+import { canShowCatalogFixtures, isStaging } from "@/lib/integration-env";
 import Link from "next/link";
 import { ArrowLeft, User } from "lucide-react";
 import { FALLBACK_PACK_PLANS } from "@/lib/fallback-data";
@@ -22,9 +23,9 @@ export default async function ReservarPage({
   }>;
 }) {
   const params = await searchParams;
-  const preview =
-    params.demo === "1" ||
-    (!isDatabaseConfigured() && process.env.NODE_ENV === "production");
+  const allowDemo = canShowCatalogFixtures();
+  const preview = allowDemo && (params.demo === "1" ||
+    (!isDatabaseConfigured() && isStaging()));
   const explorerData = preview ? null : await getBookingExplorerData();
   const demoPack = preview
     ? FALLBACK_PACK_PLANS.find((pack) => pack.id === params.pack)
@@ -79,6 +80,7 @@ export default async function ReservarPage({
             initialPackId={params.pack ?? null}
             resumeId={params.retomar ?? null}
             isLiveDb={explorerData.isLiveDb}
+            allowDemo={allowDemo}
             isAuthenticated={explorerData.isAuthenticated}
             usableCredits={explorerData.usableCredits}
             disciplines={explorerData.disciplines}

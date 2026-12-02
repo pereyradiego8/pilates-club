@@ -9,6 +9,11 @@ function isLocal() {
   return !process.env.VERCEL_ENV && process.env.NODE_ENV !== "production";
 }
 
+export function canShowCatalogFixtures() {
+  return (isLocal() && process.env.PILATES_ENV === "demo") ||
+    (isStaging() && integrationMode("MP") === "mock");
+}
+
 export function databaseUrl() {
   if (isStaging()) return process.env.PILATES_STAGING_DATABASE_URL;
   return process.env.VERCEL_ENV === "preview" ? undefined : process.env.DATABASE_URL;

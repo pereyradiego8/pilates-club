@@ -1,4 +1,4 @@
-import { databaseUrl } from "@/lib/integration-env";
+import { canShowCatalogFixtures, databaseUrl } from "@/lib/integration-env";
 import { approvedCouponUses } from "@/server/services/coupon-usage";
 import { and, asc, desc, eq, getTableColumns, gt, gte } from "drizzle-orm";
 import { db } from "@/db";
@@ -22,9 +22,7 @@ import {
   DEFAULT_CONTACT_FOOTER_CONTENT,
   DEFAULT_HERO_CONTENT,
   DEFAULT_IMPORTANT_INFO_CONTENT,
-  FALLBACK_CHECKOUT_ADDONS,
   FALLBACK_COACHES,
-  FALLBACK_COUPONS,
   FALLBACK_DISCIPLINES,
   FALLBACK_EVENTS,
   FALLBACK_FAQS,
@@ -48,6 +46,7 @@ export function isDatabaseConfigured(): boolean {
 
 export async function getPublicSiteData() {
   if (!isDatabaseConfigured()) {
+    if (!canShowCatalogFixtures()) throw new Error("El catálogo no está disponible temporalmente.");
     return {
       isLiveDb: false,
       hero: DEFAULT_HERO_CONTENT,
@@ -216,78 +215,62 @@ export async function getAdminWorkspaceData() {
     };
   }
 
-  try {
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const [
-      allDisciplines,
-      allCoaches,
-      allPacks,
-      allEvents,
-      allAddons,
-      allCoupons,
-      schedules,
-      exceptions,
-      termsHistory,
-    ] = await Promise.all([
-      db.select().from(disciplines).orderBy(asc(disciplines.sortOrder)),
-      db.select().from(coaches).orderBy(asc(coaches.sortOrder)),
-      db.select().from(packPlans).orderBy(asc(packPlans.sessionsCount)),
-      db.select().from(events).orderBy(desc(events.startsAt)),
-      db
-        .select()
-        .from(checkoutAddons)
-        .orderBy(asc(checkoutAddons.sortOrder), desc(checkoutAddons.createdAt)),
-      db
-        .select({ ...getTableColumns(discountCoupons), usesCount: approvedCouponUses })
-        .from(discountCoupons)
-        .orderBy(desc(discountCoupons.createdAt)),
-      db
-        .select()
-        .from(weeklySchedules)
-        .orderBy(asc(weeklySchedules.dayOfWeek), asc(weeklySchedules.startTime)),
-      db
-        .select()
-        .from(scheduleExceptions)
-        .where(gte(scheduleExceptions.exceptionDate, todayStr))
-        .orderBy(asc(scheduleExceptions.exceptionDate)),
-      db
-        .select()
-        .from(termsVersions)
-        .orderBy(desc(termsVersions.versionNumber)),
-    ]);
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const [
+    allDisciplines,
+    allCoaches,
+    allPacks,
+    allEvents,
+    allAddons,
+    allCoupons,
+    schedules,
+    exceptions,
+    termsHistory,
+  ] = await Promise.all([
+    db.select().from(disciplines).orderBy(asc(disciplines.sortOrder)),
+    db.select().from(coaches).orderBy(asc(coaches.sortOrder)),
+    db.select().from(packPlans).orderBy(asc(packPlans.sessionsCount)),
+    db.select().from(events).orderBy(desc(events.startsAt)),
+    db
+      .select()
+      .from(checkoutAddons)
+      .orderBy(asc(checkoutAddons.sortOrder), desc(checkoutAddons.createdAt)),
+    db
+      .select({ ...getTableColumns(discountCoupons), usesCount: approvedCouponUses })
+      .from(discountCoupons)
+      .orderBy(desc(discountCoupons.createdAt)),
+    db
+      .select()
+      .from(weeklySchedules)
+      .orderBy(asc(weeklySchedules.dayOfWeek), asc(weeklySchedules.startTime)),
+    db
+      .select()
+      .from(scheduleExceptions)
+      .where(gte(scheduleExceptions.exceptionDate, todayStr))
+      .orderBy(asc(scheduleExceptions.exceptionDate)),
+    db
+      .select()
+      .from(termsVersions)
+      .orderBy(desc(termsVersions.versionNumber)),
+  ]);
 
-    const coachMap = new Map(allCoaches.map((c) => [c.id, c.name]));
+  const coachMap = new Map(allCoaches.map((c) => [c.id, c.name]));
 
-    return {
-      ...publicData,
-      allDisciplines,
-      allCoaches,
-      allPacks,
-      allEvents: allEvents.map((ev) => ({
-        ...ev,
-        coachName: ev.coachId
-          ? coachMap.get(ev.coachId) ?? "Sin asignar"
-          : "Equipo Pilates Club ®",
-      })),
-      allAddons:
-        allAddons.length > 0 ? allAddons : FALLBACK_CHECKOUT_ADDONS,
-      allCoupons: allCoupons.length > 0 ? allCoupons : FALLBACK_COUPONS,
-      weeklySchedules: schedules,
-      scheduleExceptions: exceptions,
-      termsHistory,
-    };
-  } catch {
-    return {
-      ...publicData,
-      allDisciplines: FALLBACK_DISCIPLINES,
-      allCoaches: FALLBACK_COACHES,
-      allPacks: FALLBACK_PACK_PLANS,
-      allEvents: FALLBACK_EVENTS,
-      allAddons: FALLBACK_CHECKOUT_ADDONS,
-      allCoupons: FALLBACK_COUPONS,
-      weeklySchedules: [],
-      scheduleExceptions: [],
-      termsHistory: [],
-    };
-  }
+  return {
+    ...publicData,
+    allDisciplines,
+    allCoaches,
+    allPacks,
+    allEvents: allEvents.map((ev) => ({
+      ...ev,
+      coachName: ev.coachId
+        ? coachMap.get(ev.coachId) ?? "Sin asignar"
+        : "Equipo Pilates Club ®",
+    })),
+    allAddons,
+    allCoupons,
+    weeklySchedules: schedules,
+    scheduleExceptions: exceptions,
+    termsHistory,
+  };
 }
