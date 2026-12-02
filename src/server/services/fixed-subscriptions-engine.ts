@@ -237,8 +237,12 @@ export async function activateOrRenewFixedSubscriptionTx(
     };
   }
 
-  if (sub.status === "CANCELLED" || sub.status === "EXPIRED_UNPAID") {
-    throw new Error("El abono ya finalizó. El pago requiere conciliación antes de asignar cupos.");
+  const now = new Date();
+  if (
+    ["CANCEL_SCHEDULED", "CANCELLED", "EXPIRED_UNPAID"].includes(sub.status) ||
+    (sub.currentServiceEnd && now > sub.currentServiceEnd)
+  ) {
+    throw new Error("El abono está dado de baja o vencido. El pago requiere conciliación antes de asignar cupos.");
   }
   if (!sub.currentServiceEnd && !canSimulateFixedEnrollment()) {
     if (!sub.mpPreapprovalId) throw new Error("El primer ciclo requiere un mandato autorizado.");
@@ -261,7 +265,7 @@ export async function activateOrRenewFixedSubscriptionTx(
     );
   const slotIds = slotsRows.map((s) => s.weeklyScheduleId);
 
-  const now = new Date();
+  let scheduledBillingAt = now;
   let newStartUtc: Date;
   let newEndUtc: Date;
   let nextBillingUtc: Date;
@@ -285,6 +289,7 @@ export async function activateOrRenewFixedSubscriptionTx(
       anchorDayOfMonth: sub.anchorDayOfMonth,
       billingLeadDays: sub.billingLeadDays,
     });
+    scheduledBillingAt = windowNext.scheduledBillingAtUtc;
     newStartUtc = windowNext.nextServiceStartUtc;
     newEndUtc = windowNext.nextServiceEndUtc;
 
@@ -318,7 +323,7 @@ export async function activateOrRenewFixedSubscriptionTx(
     cycleNumber: nextCycleNumber,
     servicePeriodStart: newStartUtc,
     servicePeriodEnd: newEndUtc,
-    scheduledBillingAt: now,
+    scheduledBillingAt,
     mpPaymentId: params.mpPaymentId,
     orderId: params.orderId ?? null,
     status: "PAID",
