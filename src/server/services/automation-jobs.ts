@@ -1,6 +1,6 @@
 import { TZDate } from "@date-fns/tz";
 import { addDays, format } from "date-fns";
-import { and, eq, gt, gte, lte, sql } from "drizzle-orm";
+import { and, eq, gt, gte, isNull, lte, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   bookings,
@@ -13,6 +13,7 @@ import {
   userPacks,
   users,
 } from "@/db/schema";
+import { getMpMandate } from "@/lib/mercadopago";
 import { AR_TIMEZONE, toArgentinaTime } from "@/lib/timezone";
 import { getDemoState } from "@/server/demo/local-demo-store";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
@@ -204,7 +205,7 @@ export async function runPreBilling48hNoticeJob() {
       return { sentCount: 0 };
     }
     const sub = demo.fixedSubscription;
-    await sendPreBilling48hReminder({
+    const result = await sendPreBilling48hReminder({
       subscriptionId: sub.id,
       billingDateKey: format(toArgentinaTime(sub.nextBillingDate), "yyyy-MM-dd"),
       userId: demo.profile.id,
@@ -216,61 +217,75 @@ export async function runPreBilling48hNoticeJob() {
       amountArs: sub.recurringAmountArs,
       scheduledBillingAt: sub.nextBillingDate,
     });
-    return { sentCount: 1 };
+    return { sentCount: result.sent ? 1 : 0 };
   }
 
   const now = new Date();
   const in44Hours = new Date(now.getTime() + 44 * 60 * 60 * 1000);
   const in52Hours = new Date(now.getTime() + 52 * 60 * 60 * 1000);
 
-  const dueSoonSubs = await db
-    .select({
-      subId: fixedSubscriptions.id,
-      nextBillingDate: fixedSubscriptions.nextBillingDate,
-      amountArs: fixedSubscriptions.recurringAmountArs,
-      packName: packPlans.name,
-      userId: users.id,
-      fullName: users.fullName,
-      email: users.email,
-      phoneE164: users.phoneE164,
-      whatsappOptIn: users.whatsappOptIn,
-    })
-    .from(fixedSubscriptions)
-    .innerJoin(users, eq(fixedSubscriptions.userId, users.id))
-    .innerJoin(packPlans, eq(fixedSubscriptions.packPlanId, packPlans.id))
-    .where(
-      and(
-        eq(fixedSubscriptions.status, "ACTIVE"),
-        gte(fixedSubscriptions.nextBillingDate, in44Hours),
-        lte(fixedSubscriptions.nextBillingDate, in52Hours)
-      )
-    );
-
+  const due = and(
+    eq(fixedSubscriptions.status, "ACTIVE"),
+    isNull(fixedSubscriptions.preBillingNotifiedAt),
+    gte(fixedSubscriptions.nextBillingDate, in44Hours),
+    lte(fixedSubscriptions.nextBillingDate, in52Hours),
+  );
+  const candidates = await db.select({ id: fixedSubscriptions.id }).from(fixedSubscriptions).where(due);
+  const calendarIssues: Array<{ subscriptionId: string; localDate: string; providerDate: string | null }> = [];
   let sentCount = 0;
-  for (const s of dueSoonSubs) {
-    if (!s.nextBillingDate) continue;
-    const res = await sendPreBilling48hReminder({
-      subscriptionId: s.subId,
-      billingDateKey: format(toArgentinaTime(s.nextBillingDate), "yyyy-MM-dd"),
-      userId: s.userId,
-      fullName: s.fullName,
-      email: s.email,
-      phoneE164: s.phoneE164,
-      whatsappOptIn: s.whatsappOptIn,
-      packName: s.packName,
-      amountArs: s.amountArs,
-      scheduledBillingAt: s.nextBillingDate,
+  for (const candidate of candidates) {
+    await db.transaction(async (tx) => {
+      const [s] = await tx.select({
+        subId: fixedSubscriptions.id,
+        mpPreapprovalId: fixedSubscriptions.mpPreapprovalId,
+        nextBillingDate: fixedSubscriptions.nextBillingDate,
+        amountArs: fixedSubscriptions.recurringAmountArs,
+        packName: packPlans.name,
+        userId: users.id,
+        fullName: users.fullName,
+        email: users.email,
+        phoneE164: users.phoneE164,
+        whatsappOptIn: users.whatsappOptIn,
+      }).from(fixedSubscriptions)
+        .innerJoin(users, eq(fixedSubscriptions.userId, users.id))
+        .innerJoin(packPlans, eq(fixedSubscriptions.packPlanId, packPlans.id))
+        .where(and(eq(fixedSubscriptions.id, candidate.id), due))
+        .for("update", { of: fixedSubscriptions, skipLocked: true });
+      if (!s?.nextBillingDate) return;
+
+      const mandate = s.mpPreapprovalId
+        ? await getMpMandate(s.mpPreapprovalId).catch(() => null) : null;
+      const providerDate = mandate?.next_payment_date || null;
+      if (mandate?.status !== "authorized" || mandate.external_reference !== s.subId ||
+          !providerDate || Math.floor(Date.parse(providerDate) / 60_000) !==
+            Math.floor(s.nextBillingDate.getTime() / 60_000)) {
+        const issue = { subscriptionId: s.subId, localDate: s.nextBillingDate.toISOString(), providerDate };
+        calendarIssues.push(issue);
+        console.warn("Calendario de débito sin confirmar en Mercado Pago", issue);
+        return;
+      }
+
+      const result = await sendPreBilling48hReminder({
+        subscriptionId: s.subId,
+        billingDateKey: format(toArgentinaTime(s.nextBillingDate), "yyyy-MM-dd"),
+        userId: s.userId,
+        fullName: s.fullName,
+        email: s.email,
+        phoneE164: s.phoneE164,
+        whatsappOptIn: s.whatsappOptIn,
+        packName: s.packName,
+        amountArs: s.amountArs,
+        scheduledBillingAt: s.nextBillingDate,
+      });
+      if (result.sent || result.channelUsed === "DUPLICATE") {
+        await tx.update(fixedSubscriptions).set({ preBillingNotifiedAt: now })
+          .where(eq(fixedSubscriptions.id, s.subId));
+      }
+      if (result.sent) sentCount++;
     });
-    if (res.sent) {
-      await db
-        .update(fixedSubscriptions)
-        .set({ preBillingNotifiedAt: now })
-        .where(eq(fixedSubscriptions.id, s.subId));
-      sentCount++;
-    }
   }
 
-  return { sentCount };
+  return { sentCount, calendarIssues };
 }
 
 /**

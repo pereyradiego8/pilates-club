@@ -14,6 +14,7 @@ export function canSimulateFixedEnrollment() {
 
 export async function getMpMandate(id: string): Promise<{
   id: string; status: string; external_reference: string;
+  next_payment_date?: string | null;
   auto_recurring: { currency_id: string; transaction_amount: number };
 }> {
   const response = await fetch(`https://api.mercadopago.com/preapproval/${encodeURIComponent(id)}`, {

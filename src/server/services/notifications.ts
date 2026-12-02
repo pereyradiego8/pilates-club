@@ -165,6 +165,10 @@ export async function dispatchOmnichannelNotification(
     providerMsgId = emailRes.data?.id ?? null;
   }
 
+  if (params.templateKey === "FIXED_DEBIT_48H_NOTICE" && !providerMsgId) {
+    return { sent: false, channelUsed: "EMAIL" };
+  }
+
   const insertedEmail = await db
     .insert(notificationLogs)
     .values({

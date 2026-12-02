@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import {
   runAllDailyJobsBundle,
   runReleaseCheckoutHoldsJob,
+  runPreBilling48hNoticeJob,
   runUpcomingClassRemindersJob,
 } from "@/server/services/automation-jobs";
 
@@ -25,11 +26,12 @@ export async function GET(request: Request) {
   const scope = searchParams.get("scope") ?? "daily";
 
   if (scope === "frequent") {
-    const [holds, reminders] = await Promise.all([
+    const [holds, reminders, debitNotices] = await Promise.all([
       runReleaseCheckoutHoldsJob(),
       runUpcomingClassRemindersJob(),
+      runPreBilling48hNoticeJob(),
     ]);
-    return NextResponse.json({ ok: true, scope, holds, reminders });
+    return NextResponse.json({ ok: true, scope, holds, reminders, debitNotices });
   }
 
   const summary = await runAllDailyJobsBundle();
