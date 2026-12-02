@@ -12,7 +12,7 @@ import {
   fixedSubscriptions,
   orders,
 } from "@/db/schema";
-import { updateMpPreapprovalCardToken } from "@/lib/mercadopago";
+import { fetchMpPaymentById, updateMpPreapprovalCardToken } from "@/lib/mercadopago";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { AR_TIMEZONE, computeNextFixedSubscriptionWindow } from "@/lib/timezone";
 import { getDemoState } from "@/server/demo/local-demo-store";
@@ -467,5 +467,31 @@ export async function simulateSubscriptionLifecycleEventAction(
       ok: false as const,
       error: err instanceof Error ? err.message : "Error en simulación.",
     };
+  }
+}
+export async function reconcileCouponPaymentRefundAction(orderId: string) {
+  try {
+    await requireAdminOrStaff();
+    const id = z.string().uuid().parse(orderId);
+    const [order] = await db.select().from(orders).where(eq(orders.id, id));
+    if (order?.paymentStatus === "REFUNDED") return { ok: true as const };
+    if (order?.paymentStatus !== "COUPON_PAYMENT_REVIEW" || !order.mpPaymentId) {
+      return { ok: false as const, error: "No hay un pago de cupón pendiente de revisión." };
+    }
+
+    const payment = await fetchMpPaymentById(order.mpPaymentId);
+    if (String(payment.id) !== order.mpPaymentId || payment.external_reference !== id ||
+        payment.status !== "refunded") {
+      return { ok: false as const, error: "Mercado Pago todavía no confirma una devolución total." };
+    }
+
+    await db.update(orders).set({ paymentStatus: "REFUNDED" }).where(
+      and(eq(orders.id, id), eq(orders.paymentStatus, "COUPON_PAYMENT_REVIEW")),
+    );
+    revalidatePath("/admin/operacion");
+    revalidatePath("/mi-cuenta");
+    return { ok: true as const };
+  } catch {
+    return { ok: false as const, error: "No se pudo verificar la devolución. Intentá nuevamente." };
   }
 }

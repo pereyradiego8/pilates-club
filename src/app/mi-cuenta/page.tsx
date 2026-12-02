@@ -33,7 +33,7 @@ export default async function MiCuentaPage({
     initialTab = "FIJO";
   } else if (params.pago === "aprobado") {
     initialBanner =
-      "Consultá el estado de tu pago en Mis compras. Tus sesiones se acreditan cuando Mercado Pago confirma el cobro.";
+      "Consultá en Mis compras el estado del pago y de la acreditación.";
     initialTab = "COMPRAS";
   } else if (params.pago === "revision") {
     initialBanner =

@@ -17,6 +17,7 @@ export default async function AdminOperacionPage({
       sessions={data.sessions}
       students={data.students}
       vouchers={data.vouchers}
+      couponPaymentsInReview={data.couponPaymentsInReview}
       pendingTransferOrders={data.pendingTransferOrders}
     />
   );

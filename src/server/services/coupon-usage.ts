@@ -34,14 +34,16 @@ export async function couponUsage(
   return usage;
 }
 
+export class CouponCapacityError extends Error {}
+
 export function assertCouponCapacity(
   coupon: Pick<typeof discountCoupons.$inferSelect, "maxUsesTotal" | "maxUsesPerUser">,
   usage: Awaited<ReturnType<typeof couponUsage>>,
 ) {
   if (coupon.maxUsesTotal !== null && usage.total >= coupon.maxUsesTotal) {
-    throw new Error("El código promocional alcanzó su límite de usos.");
+    throw new CouponCapacityError("El código promocional alcanzó su límite de usos.");
   }
   if (usage.personal >= coupon.maxUsesPerUser) {
-    throw new Error("Ya alcanzaste el límite de usos de este cupón.");
+    throw new CouponCapacityError("Ya alcanzaste el límite de usos de este cupón.");
   }
 }

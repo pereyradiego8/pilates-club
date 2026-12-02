@@ -119,7 +119,7 @@ export async function POST(request: Request) {
               .where(eq(orders.id, previousPayment.external_reference))
               .limit(1);
             needsLegacyRecovery =
-              Boolean(relatedOrder) && relatedOrder.paymentStatus !== "APPROVED";
+              relatedOrder?.paymentStatus === "PENDING";
           }
         }
 
@@ -229,13 +229,13 @@ export async function POST(request: Request) {
 
         if (
           order.paymentStatus !== "PENDING" &&
-          order.paymentStatus !== "APPROVED"
+          !["APPROVED", "COUPON_PAYMENT_REVIEW", "REFUNDED"].includes(order.paymentStatus)
         ) {
           throw new Error("La orden no está en un estado habilitado para acreditación.");
         }
 
         if (
-          order.paymentStatus === "APPROVED" &&
+          order.paymentStatus !== "PENDING" &&
           order.mpPaymentId &&
           order.mpPaymentId !== String(mpPayment.id)
         ) {
@@ -245,6 +245,7 @@ export async function POST(request: Request) {
         await fulfillApprovedOrderTransaction({
           orderId: order.id,
           mpPaymentId: String(mpPayment.id),
+          providerApprovedAt: mpPayment.date_approved ? new Date(mpPayment.date_approved) : new Date(),
         });
       }
     }

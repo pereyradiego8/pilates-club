@@ -14,6 +14,7 @@ import {
 import {
   approveBankTransferOrderAction,
   markVoucherRedeemedAction,
+  reconcileCouponPaymentRefundAction,
 } from "@/server/actions/module4";
 
 interface AdminOperationsProps {
@@ -48,6 +49,9 @@ interface AdminOperationsProps {
     status: string;
     expiresAtIso: string;
   }>;
+  couponPaymentsInReview: Array<{
+    id: string; orderNumber: number; studentName: string; totalArs: number; mpPaymentId: string | null;
+  }>;
   pendingTransferOrders: Array<{
     id: string;
     orderNumber: number;
@@ -63,6 +67,7 @@ export function AdminOperationsClient({
   students,
   vouchers,
   pendingTransferOrders,
+  couponPaymentsInReview,
 }: AdminOperationsProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -107,6 +112,30 @@ export function AdminOperationsClient({
         <div className="rounded-editorial border border-border bg-surface px-4 py-3 text-sm text-ink shadow-card">
           {feedback}
         </div>
+      )}
+
+      {couponPaymentsInReview.length > 0 && (
+        <section className="card-editorial space-y-3 p-6">
+          <h2 className="text-xl font-serif">Pagos tardíos con cupón</h2>
+          <p className="text-sm">El cupón ya no tiene usos disponibles. Buscá el pago por su ID en Mercado Pago, realizá la devolución total y verificála acá.</p>
+          <ul className="space-y-2">
+            {couponPaymentsInReview.map((order) => (
+              <li key={order.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border p-3">
+                <div className="text-sm">
+                  <p>Orden #{order.orderNumber} · {order.studentName} · {formatCurrencyARS(order.totalArs)}</p>
+                  <p>Pago Mercado Pago #{order.mpPaymentId}</p>
+                </div>
+                <button type="button" className="btn-secondary" disabled={isPending} onClick={() =>
+                  startTransition(async () => {
+                    const result = await reconcileCouponPaymentRefundAction(order.id);
+                    setFeedback(result.ok ? "Devolución verificada." : result.error);
+                    if (result.ok) router.refresh();
+                  })
+                }>Verificar devolución</button>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
       {/* TRANSFERENCIAS EXCEPCIONALES PENDIENTES (SOLO SI SE HABILITÓ EN ALGÚN PACK) */}

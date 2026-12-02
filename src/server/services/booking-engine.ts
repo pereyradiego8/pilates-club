@@ -1,4 +1,5 @@
-import { assertCouponCapacity, couponUsage } from "@/server/services/coupon-usage";
+import { checkoutWindowMs } from "@/lib/pack-coupon";
+import { assertCouponCapacity, CouponCapacityError, couponUsage } from "@/server/services/coupon-usage";
 import { discountCoupons } from "@/db/schema";
 import { randomBytes } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
@@ -512,6 +513,7 @@ export async function executeSixHourCancellationTx(params: {
 export async function fulfillApprovedOrderTransaction(params: {
   orderId: string;
   mpPaymentId: string;
+  providerApprovedAt?: Date;
 }) {
   const outcome = await db.transaction(async (tx) => {
     const [order] = await tx
@@ -524,15 +526,31 @@ export async function fulfillApprovedOrderTransaction(params: {
       throw new Error(`Orden ${params.orderId} no encontrada.`);
     }
 
-    if (order.paymentStatus === "APPROVED") {
+    if (["APPROVED", "COUPON_PAYMENT_REVIEW", "REFUNDED"].includes(order.paymentStatus)) {
+      if (order.paymentMethod === "MERCADOPAGO" && order.mpPaymentId !== params.mpPaymentId) {
+        throw new Error("La orden ya tiene registrado otro pago de Mercado Pago.");
+      }
       return { alreadyProcessed: true as const, order };
     }
 
     if (order.couponId) {
       const [coupon] = await tx.select().from(discountCoupons)
         .where(eq(discountCoupons.id, order.couponId)).for("update");
-      const usage = await couponUsage(tx, coupon.id, new Date(), order.userId, order.id);
-      assertCouponCapacity(coupon, usage);
+      const now = new Date();
+      const usage = await couponUsage(tx, coupon.id, now, order.userId, order.id);
+      try {
+        assertCouponCapacity(coupon, usage);
+      } catch (error) {
+        if (!(error instanceof CouponCapacityError) || order.paymentMethod !== "MERCADOPAGO" ||
+            !params.providerApprovedAt || now.getTime() - order.createdAt.getTime() < checkoutWindowMs) throw error;
+
+        const [reviewOrder] = await tx.update(orders).set({
+          paymentStatus: "COUPON_PAYMENT_REVIEW",
+          mpPaymentId: params.mpPaymentId,
+          paidAt: params.providerApprovedAt,
+        }).where(eq(orders.id, order.id)).returning();
+        return { alreadyProcessed: true as const, order: reviewOrder };
+      }
     }
 
     const now = new Date();
