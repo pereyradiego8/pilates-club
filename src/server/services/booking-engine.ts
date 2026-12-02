@@ -43,9 +43,11 @@ async function consumeCreditsFromUserPacksTx(
   params: {
     userId: string;
     bookingIdsWithTitles: Array<{ bookingId: string; label: string }>;
+    now?: Date;
   }
 ): Promise<Array<{ bookingId: string; userPackId: string }>> {
-  const now = new Date();
+  const now = params.now ?? new Date();
+  const eligibilityAt = now.toISOString();
 
   const lockedPacksResult = await tx.execute(sql`
     SELECT id, sessions_remaining, activation_trigger, validity_days, status, expires_at
@@ -53,8 +55,8 @@ async function consumeCreditsFromUserPacksTx(
     WHERE user_id = ${params.userId}::uuid
       AND status IN ('ACTIVE', 'PENDING_FIRST_USE')
       AND sessions_remaining > 0
-      AND (activated_at IS NULL OR activated_at <= NOW())
-      AND (expires_at IS NULL OR expires_at > NOW())
+      AND (activated_at IS NULL OR activated_at <= ${eligibilityAt}::timestamptz)
+      AND (expires_at IS NULL OR expires_at > ${eligibilityAt}::timestamptz)
     ORDER BY
       CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END ASC,
       expires_at ASC NULLS LAST,
@@ -727,6 +729,7 @@ export async function fulfillApprovedOrderTransaction(params: {
       if (heldBookings.length > 0) {
         const assignments = await consumeCreditsFromUserPacksTx(tx, {
           userId: order.userId,
+          now,
           bookingIdsWithTitles: heldBookings.map((b) => ({
             bookingId: b.id,
             label: `Confirmación automática post-pago orden #${order.orderNumber}`,
