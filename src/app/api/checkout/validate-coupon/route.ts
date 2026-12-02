@@ -1,3 +1,4 @@
+import { couponUsage } from "@/server/services/coupon-usage";
 import { NextResponse } from "next/server";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -40,7 +41,9 @@ export async function POST(request: Request) {
       { status: 404 },
     );
   try {
-    const discountArs = packDiscountArs(coupon, input.data.subtotalArs);
+    const now = new Date();
+    const usesCount = isDatabaseConfigured() ? (await couponUsage(db, coupon.id, now)).total : coupon.usesCount;
+    const discountArs = packDiscountArs({ ...coupon, usesCount }, input.data.subtotalArs, now);
     const label =
       coupon.discountType === "PERCENTAGE"
         ? `${coupon.discountValue}% OFF`

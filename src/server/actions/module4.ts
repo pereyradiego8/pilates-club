@@ -1,5 +1,6 @@
 "use server";
 
+import { TZDate } from "@date-fns/tz";
 import { and, eq, gt } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
@@ -13,7 +14,7 @@ import {
 } from "@/db/schema";
 import { updateMpPreapprovalCardToken } from "@/lib/mercadopago";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { computeNextFixedSubscriptionWindow } from "@/lib/timezone";
+import { AR_TIMEZONE, computeNextFixedSubscriptionWindow } from "@/lib/timezone";
 import { getDemoState } from "@/server/demo/local-demo-store";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
 import { fulfillApprovedOrderTransaction } from "@/server/services/booking-engine";
@@ -129,13 +130,24 @@ const couponSchema = z.object({
   discountValue: z.coerce.number().int().positive(),
   minOrderArs: z.coerce.number().int().min(0).default(0),
   maxUsesTotal: z.coerce.number().int().positive().optional(),
-  validUntilDate: z.string().optional(),
+  validFromDate: z.string().date().optional(),
+  validUntilDate: z.string().date().optional(),
 });
 
 export async function saveDiscountCouponAction(rawInput: unknown) {
   try {
     const data = couponSchema.parse(rawInput);
     const upperCode = data.code.toUpperCase().replace(/\s+/g, "");
+    const now = new Date();
+    const argentinaDate = (date: string, endOfDay: boolean) => {
+      const [year, month, day] = date.split("-").map(Number);
+      return new Date(new TZDate(year, month - 1, day, endOfDay ? 23 : 0,
+        endOfDay ? 59 : 0, endOfDay ? 59 : 0, endOfDay ? 999 : 0, AR_TIMEZONE).getTime());
+    };
+    const validFrom = data.validFromDate ? argentinaDate(data.validFromDate, false) : now;
+    const validUntil = data.validUntilDate ? argentinaDate(data.validUntilDate, true) : null;
+    if (validUntil && validUntil < validFrom) throw new Error("La fecha de fin debe ser igual o posterior al inicio.");
+
 
     if (!isDatabaseConfigured()) {
       const demo = getDemoState();
@@ -146,10 +158,8 @@ export async function saveDiscountCouponAction(rawInput: unknown) {
         discountValue: data.discountValue,
         appliesTo: "ALL",
         minOrderArs: data.minOrderArs,
-        validFrom: new Date(),
-        validUntil: data.validUntilDate
-          ? new Date(`${data.validUntilDate}T23:59:59Z`)
-          : new Date(Date.now() + 60 * 86400000),
+        validFrom,
+        validUntil: validUntil ?? new Date(now.getTime() + 60 * 86400000),
         maxUsesTotal: data.maxUsesTotal ?? 100,
         maxUsesPerUser: 1,
         usesCount: 0,
@@ -166,9 +176,8 @@ export async function saveDiscountCouponAction(rawInput: unknown) {
       discountValue: data.discountValue,
       appliesTo: "ALL",
       minOrderArs: data.minOrderArs,
-      validUntil: data.validUntilDate
-        ? new Date(`${data.validUntilDate}T23:59:59Z`)
-        : null,
+      validFrom,
+      validUntil,
       maxUsesTotal: data.maxUsesTotal ?? null,
       isActive: true,
     });

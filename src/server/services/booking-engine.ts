@@ -1,3 +1,5 @@
+import { assertCouponCapacity, couponUsage } from "@/server/services/coupon-usage";
+import { discountCoupons } from "@/db/schema";
 import { randomBytes } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { db, type DbTransaction } from "@/db";
@@ -524,6 +526,13 @@ export async function fulfillApprovedOrderTransaction(params: {
 
     if (order.paymentStatus === "APPROVED") {
       return { alreadyProcessed: true as const, order };
+    }
+
+    if (order.couponId) {
+      const [coupon] = await tx.select().from(discountCoupons)
+        .where(eq(discountCoupons.id, order.couponId)).for("update");
+      const usage = await couponUsage(tx, coupon.id, new Date(), order.userId, order.id);
+      assertCouponCapacity(coupon, usage);
     }
 
     const now = new Date();

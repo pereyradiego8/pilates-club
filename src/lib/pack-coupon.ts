@@ -1,5 +1,6 @@
 import type { discountCoupons } from "@/db/schema";
 
+export const checkoutWindowMs = 10 * 60 * 1000;
 type PackCoupon = Pick<
   typeof discountCoupons.$inferSelect,
   | "validFrom"

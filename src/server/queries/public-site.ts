@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, gt, gte } from "drizzle-orm";
+import { approvedCouponUses } from "@/server/services/coupon-usage";
+import { and, asc, desc, eq, getTableColumns, gt, gte } from "drizzle-orm";
 import { db } from "@/db";
 import {
   checkoutAddons,
@@ -236,7 +237,7 @@ export async function getAdminWorkspaceData() {
         .from(checkoutAddons)
         .orderBy(asc(checkoutAddons.sortOrder), desc(checkoutAddons.createdAt)),
       db
-        .select()
+        .select({ ...getTableColumns(discountCoupons), usesCount: approvedCouponUses })
         .from(discountCoupons)
         .orderBy(desc(discountCoupons.createdAt)),
       db

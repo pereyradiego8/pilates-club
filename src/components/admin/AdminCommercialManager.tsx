@@ -96,7 +96,9 @@ export function AdminCommercialManager({
   );
   const [couponVal, setCouponVal] = useState(10);
   const [couponMin, setCouponMin] = useState(0);
-  const [couponMaxUses, setCouponMaxUses] = useState(50);
+  const [couponMaxUses, setCouponMaxUses] = useState("50");
+  const [couponStart, setCouponStart] = useState("");
+  const [couponEnd, setCouponEnd] = useState("");
 
   // Event form
   const [evTitle, setEvTitle] = useState("");
@@ -318,7 +320,9 @@ export function AdminCommercialManager({
                 discountType: couponType,
                 discountValue: couponVal,
                 minOrderArs: couponMin,
-                maxUsesTotal: couponMaxUses,
+                maxUsesTotal: couponMaxUses || undefined,
+                validFromDate: couponStart || undefined,
+                validUntilDate: couponEnd || undefined,
               });
               if (res.ok) setCouponCode("");
               setMessage(
@@ -362,6 +366,15 @@ export function AdminCommercialManager({
             placeholder="Mínimo ARS"
             className="rounded-xl border border-border bg-canvas/50 px-3 py-2 text-xs"
           />
+          <label className="text-xs">Vigente desde
+            <input type="date" className="block w-full rounded border border-border p-2" value={couponStart} onChange={(e) => setCouponStart(e.target.value)} />
+          </label>
+          <label className="text-xs">Vigente hasta
+            <input type="date" className="block w-full rounded border border-border p-2" min={couponStart || undefined} value={couponEnd} onChange={(e) => setCouponEnd(e.target.value)} />
+          </label>
+          <label className="text-xs">Tope total de usos
+            <input type="number" min={1} className="block w-full rounded border border-border p-2" value={couponMaxUses} onChange={(e) => setCouponMaxUses(e.target.value)} />
+          </label>
           <button
             type="submit"
             disabled={isPending}

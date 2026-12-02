@@ -1,3 +1,4 @@
+import { checkoutWindowMs } from "@/lib/pack-coupon";
 import { createHmac, timingSafeEqual } from "crypto";
 import { MercadoPagoConfig, Payment, Preference } from "mercadopago";
 
@@ -58,6 +59,7 @@ export function verifyMercadoPagoWebhookSignature(params: {
 }
 
 export async function createMpCheckoutPreference(params: {
+  createdAt: Date;
   orderId: string;
   payerEmail: string;
   items: Array<{
@@ -73,7 +75,7 @@ export async function createMpCheckoutPreference(params: {
   });
   const preference = new Preference(mpClient);
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
+  const expiresAt = new Date(params.createdAt.getTime() + checkoutWindowMs);
 
   return await preference.create({
     body: {

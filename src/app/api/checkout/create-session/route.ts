@@ -1,3 +1,4 @@
+import { assertCouponCapacity, couponUsage } from "@/server/services/coupon-usage";
 import { NextResponse } from "next/server";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -328,13 +329,11 @@ export async function POST(request: Request) {
           .for("update");
 
         if (!coupon) throw new Error("El código promocional no es válido.");
-        discountArs = packDiscountArs(coupon, plan.priceArs);
+        const now = new Date();
+        const usage = await couponUsage(tx, coupon.id, now, user.id);
+        assertCouponCapacity(coupon, usage);
+        discountArs = packDiscountArs({ ...coupon, usesCount: usage.total }, plan.priceArs, now);
         couponId = coupon.id;
-
-        await tx
-          .update(discountCoupons)
-          .set({ usesCount: sql`${discountCoupons.usesCount} + 1` })
-          .where(eq(discountCoupons.id, coupon.id));
       }
 
       // Extras / Upsells seleccionados en el Checkout (estilo PedidosYa)
@@ -396,6 +395,7 @@ export async function POST(request: Request) {
         .insert(orders)
         .values({
           id: orderId,
+          createdAt: new Date(),
           userId: user.id,
           subtotalArs,
           discountArs,
@@ -638,6 +638,7 @@ export async function POST(request: Request) {
 
       const prefResponse = await createMpCheckoutPreference({
         orderId: checkoutTx.order.id,
+        createdAt: checkoutTx.order.createdAt,
         payerEmail: user.email ?? "",
         items: mpItems,
         appUrl,
