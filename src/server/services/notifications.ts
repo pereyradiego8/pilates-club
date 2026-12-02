@@ -21,6 +21,7 @@ interface DispatchOmnichannelParams {
   recipientEmail: string;
   recipientPhoneE164?: string | null;
   whatsappOptIn: boolean;
+  requireProviderDelivery?: boolean;
   requiresOptIn: boolean; // True en recordatorios periódicos; si optIn=false salta a Email
   templateKey: NotificationTemplateKey;
   dedupKey: string;
@@ -165,7 +166,7 @@ export async function dispatchOmnichannelNotification(
     providerMsgId = emailRes.data?.id ?? null;
   }
 
-  if (params.templateKey === "FIXED_DEBIT_48H_NOTICE" && !providerMsgId) {
+  if ((params.requireProviderDelivery || params.templateKey === "FIXED_DEBIT_48H_NOTICE") && !providerMsgId) {
     return { sent: false, channelUsed: "EMAIL" };
   }
 
@@ -494,6 +495,7 @@ export async function sendWaitlistSpotReleasedAlert(params: {
   disciplineName: string;
   coachName: string;
   startsAt: Date;
+  requireProviderDelivery?: boolean;
 }) {
   const firstName = params.fullName.split(" ")[0];
   const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
@@ -512,6 +514,7 @@ export async function sendWaitlistSpotReleasedAlert(params: {
     recipientPhoneE164: params.phoneE164,
     whatsappOptIn: params.whatsappOptIn,
     requiresOptIn: false,
+    requireProviderDelivery: params.requireProviderDelivery,
     templateKey: "WAITLIST_SPOT_RELEASED",
     dedupKey: `waitlist_spot:${params.waitlistEntryId}`,
     subject: `¡Se liberó una cama en ${params.disciplineName}! · Pilates Club ®`,

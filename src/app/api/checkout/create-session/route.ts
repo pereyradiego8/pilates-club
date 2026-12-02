@@ -1,3 +1,4 @@
+import { releaseExpiredCheckoutHolds } from "@/server/services/checkout-holds";
 import { assertCouponCapacity, couponUsage } from "@/server/services/coupon-usage";
 import { NextResponse } from "next/server";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
@@ -209,7 +210,7 @@ export async function POST(request: Request) {
     const isFixedSubscriptionInit = parsed.fixedSlotIds.length > 0;
 
     const checkoutTx = await db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT public.release_expired_booking_holds()`);
+      await releaseExpiredCheckoutHolds(tx);
 
       // Serializa checkouts y reservas simultáneas de la misma alumna.
       await tx

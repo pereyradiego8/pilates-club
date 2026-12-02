@@ -1,3 +1,4 @@
+import { releaseExpiredCheckoutHolds } from "@/server/services/checkout-holds";
 import { checkoutWindowMs } from "@/lib/pack-coupon";
 import { assertCouponCapacity, CouponCapacityError, couponUsage } from "@/server/services/coupon-usage";
 import { discountCoupons } from "@/db/schema";
@@ -153,7 +154,7 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
   }
 
   const txResult = await db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT public.release_expired_booking_holds()`);
+    await releaseExpiredCheckoutHolds(tx);
 
     // Serializa reservas concurrentes de una misma alumna, incluso cuando
     // los turnos seleccionados son sesiones distintas que podrían superponerse.

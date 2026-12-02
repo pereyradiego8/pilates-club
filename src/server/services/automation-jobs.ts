@@ -1,3 +1,4 @@
+import { notifyExpiredCheckoutWaitlist, releaseExpiredCheckoutHolds } from "./checkout-holds";
 import { TZDate } from "@date-fns/tz";
 import { addDays, format } from "date-fns";
 import { and, eq, gt, gte, isNull, lte, sql } from "drizzle-orm";
@@ -29,12 +30,10 @@ import {
  * 1. Libera holds de checkout (>10 min sin pago aprobado)
  */
 export async function runReleaseCheckoutHoldsJob() {
-  if (!isDatabaseConfigured()) return { releasedCount: 0 };
-  const rows = await db.execute(
-    sql`SELECT public.release_expired_booking_holds() AS count`
-  );
-  const count = Number((rows as unknown as Array<{ count: number }>)[0]?.count ?? 0);
-  return { releasedCount: count };
+  if (!isDatabaseConfigured()) return { releasedCount: 0, notifiedCount: 0 };
+  const releasedCount = await db.transaction(releaseExpiredCheckoutHolds);
+  const notifiedCount = await notifyExpiredCheckoutWaitlist();
+  return { releasedCount, notifiedCount };
 }
 
 /**
