@@ -53,6 +53,7 @@ export async function confirmBookingBatchAction(rawInput: unknown) {
     if (!user) {
       return {
         ok: false as const,
+        authenticationRequired: true as const,
         error: "Ingresá con tu email para confirmar tus reservas.",
       };
     }

@@ -16,6 +16,7 @@ import {
   users,
   weeklySchedules,
 } from "@/db/schema";
+import { packDiscountArs } from "@/lib/pack-coupon";
 import { FALLBACK_PACK_PLANS } from "@/lib/fallback-data";
 import {
   createMpCheckoutPreference,
@@ -50,6 +51,7 @@ const createCheckoutSchema = z.object({
   couponCode: z.string().trim().optional(),
   paymentMethod: z.enum(["MERCADOPAGO", "BANK_TRANSFER"]).default("MERCADOPAGO"),
   transferReference: z.string().trim().optional(),
+  expectedTotalArs: z.number().int().nonnegative().optional(),
   acceptedTermsVersion: z.number().int().positive(),
   acceptedBookingTermsVersion: z.number().int().positive().optional(),
 }).refine((input) => (!input.cartSessionIds.length && !input.fixedSlotIds.length) ||
@@ -57,6 +59,14 @@ const createCheckoutSchema = z.object({
   message: "Aceptá también los términos de la reserva antes de continuar.",
   path: ["acceptedBookingTermsVersion"],
 });
+
+class QuoteChangedError extends Error {
+  constructor() { super("El total cambió. Revisá el importe actualizado antes de confirmar."); }
+}
+
+function verifyQuotedTotal(expected: number | undefined, current: number) {
+  if (expected !== undefined && current !== expected) throw new QuoteChangedError();
+}
 
 export async function POST(request: Request) {
   try {
@@ -106,12 +116,8 @@ export async function POST(request: Request) {
         const foundCoupon = demo.coupons.find(
           (c) => c.code === clean && c.isActive
         );
-        if (foundCoupon && plan.priceArs >= foundCoupon.minOrderArs) {
-          discountArs =
-            foundCoupon.discountType === "PERCENTAGE"
-              ? Math.round((plan.priceArs * foundCoupon.discountValue) / 100)
-              : Math.min(plan.priceArs, foundCoupon.discountValue);
-        }
+        if (!foundCoupon) throw new Error("El código promocional no es válido.");
+        discountArs = packDiscountArs(foundCoupon, plan.priceArs);
       }
 
       let addonsTotal = 0;
@@ -122,6 +128,7 @@ export async function POST(request: Request) {
 
       const finalTotalArs =
         Math.max(0, plan.priceArs - discountArs) + addonsTotal;
+      verifyQuotedTotal(parsed.expectedTotalArs, finalTotalArs);
 
       if (parsed.paymentMethod === "BANK_TRANSFER") {
         if (!plan.allowBankTransfer) {
@@ -321,29 +328,7 @@ export async function POST(request: Request) {
           .for("update");
 
         if (!coupon) throw new Error("El código promocional no es válido.");
-        const nowForCoupon = new Date();
-        if (coupon.validFrom > nowForCoupon) {
-          throw new Error("El código promocional todavía no está vigente.");
-        }
-        if (coupon.validUntil && coupon.validUntil < nowForCoupon) {
-          throw new Error("El código promocional ya venció.");
-        }
-        if (!["PACKS", "ALL"].includes(coupon.appliesTo)) {
-          throw new Error("Este cupón no se puede aplicar a la compra seleccionada.");
-        }
-        if (coupon.maxUsesTotal && coupon.usesCount >= coupon.maxUsesTotal) {
-          throw new Error("El código promocional agotó sus usos.");
-        }
-        if (plan.priceArs < coupon.minOrderArs) {
-          throw new Error(
-            `El cupón requiere un mínimo de $${coupon.minOrderArs.toLocaleString("es-AR")}.`
-          );
-        }
-
-        discountArs =
-          coupon.discountType === "PERCENTAGE"
-            ? Math.round((plan.priceArs * coupon.discountValue) / 100)
-            : Math.min(plan.priceArs, coupon.discountValue);
+        discountArs = packDiscountArs(coupon, plan.priceArs);
         couponId = coupon.id;
 
         await tx
@@ -394,6 +379,7 @@ export async function POST(request: Request) {
       const subtotalArs = plan.priceArs;
       const netPackArs = Math.max(0, subtotalArs - discountArs);
       const totalArs = netPackArs + addonsTotalArs;
+      verifyQuotedTotal(parsed.expectedTotalArs, totalArs);
       const orderId = crypto.randomUUID();
 
       const legalMeta = await recordLegalTermsAcceptance(tx, {
@@ -678,6 +664,9 @@ export async function POST(request: Request) {
       mode: "DB_SANDBOX",
     });
   } catch (err) {
+    if (err instanceof QuoteChangedError) {
+      return NextResponse.json({ error: err.message, code: "QUOTE_CHANGED" }, { status: 409 });
+    }
     return NextResponse.json(
       {
         error:

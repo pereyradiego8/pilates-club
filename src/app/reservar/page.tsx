@@ -18,6 +18,7 @@ export default async function ReservarPage({
     disciplina?: string;
     pack?: string;
     demo?: string;
+    retomar?: string;
   }>;
 }) {
   const params = await searchParams;
@@ -76,6 +77,7 @@ export default async function ReservarPage({
             initialDisciplineSlug={params.disciplina ?? null}
             initialCoachSlug={params.coach ?? null}
             initialPackId={params.pack ?? null}
+            resumeId={params.retomar ?? null}
             isLiveDb={explorerData.isLiveDb}
             isAuthenticated={explorerData.isAuthenticated}
             usableCredits={explorerData.usableCredits}

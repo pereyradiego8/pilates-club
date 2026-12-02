@@ -3,19 +3,20 @@
 import { Suspense, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
+import { authReturnPath } from "@/lib/auth-return";
 import { requestEmailOtpAction, verifyEmailOtpAction } from "@/server/actions/auth";
 
 function IngresarFormContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const nextPath = searchParams.get("next") ?? "/mi-cuenta";
+  const nextPath = authReturnPath(searchParams.get("next"));
 
   const [step, setStep] = useState<"EMAIL" | "OTP">("EMAIL");
   const [email, setEmail] = useState("");
   const [fullName, setFullName] = useState("");
   const [token, setToken] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(searchParams.get("error") === "auth_callback" ? "El enlace ya no está disponible. Pedí un nuevo código para continuar." : null);
   const [isPending, startTransition] = useTransition();
 
   const handleRequestOtp = (e: React.FormEvent) => {
@@ -26,6 +27,7 @@ function IngresarFormContent() {
     startTransition(async () => {
       const res = await requestEmailOtpAction({
         email,
+        next: nextPath,
         fullName: fullName.trim() || undefined,
       });
       if (!res.ok) {
@@ -47,7 +49,7 @@ function IngresarFormContent() {
         setError(res.error);
         return;
       }
-      router.push(nextPath);
+      router.replace(nextPath);
       router.refresh();
     });
   };
