@@ -6,6 +6,23 @@ export function hasRealMercadoPagoToken(): boolean {
   return Boolean(token && !token.includes("...") && token.length > 20);
 }
 
+// El alta actual solo simula un abono. Los cobros y mandatos reales requieren dos confirmaciones.
+export function canSimulateFixedEnrollment() {
+  return process.env.NODE_ENV !== "production" && !hasRealMercadoPagoToken();
+}
+
+export async function getMpMandate(id: string): Promise<{
+  id: string; status: string; external_reference: string;
+  auto_recurring: { currency_id: string; transaction_amount: number };
+}> {
+  const response = await fetch(`https://api.mercadopago.com/preapproval/${encodeURIComponent(id)}`, {
+    headers: { Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}` },
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error("No se pudo verificar el mandato en Mercado Pago.");
+  return response.json();
+}
+
 export function verifyMercadoPagoWebhookSignature(params: {
   xSignature: string | null;
   xRequestId: string | null;
@@ -135,7 +152,8 @@ export async function createMpPreapprovalMandate(params: {
 }
 
 export async function cancelMpPreapprovalMandate(preapprovalId: string): Promise<void> {
-  if (!hasRealMercadoPagoToken() || preapprovalId.startsWith("SANDBOX-")) return;
+  if (canSimulateFixedEnrollment() && preapprovalId.startsWith("SANDBOX-")) return;
+  if (!hasRealMercadoPagoToken()) throw new Error("No se pudo confirmar la baja con Mercado Pago.");
 
   const res = await fetch(
     `https://api.mercadopago.com/preapproval/${encodeURIComponent(preapprovalId)}`,
@@ -150,8 +168,8 @@ export async function cancelMpPreapprovalMandate(preapprovalId: string): Promise
   );
 
   if (!res.ok) {
-    const errText = await res.text();
-    console.error("Advertencia al cancelar preapproval en MP:", errText);
+    const current = await getMpMandate(preapprovalId);
+    if (current.status !== "cancelled") throw new Error("Mercado Pago todavía no confirmó la baja. Volvé a intentarlo.");
   }
 }
 
@@ -159,9 +177,8 @@ export async function updateMpPreapprovalCardToken(params: {
   preapprovalId: string;
   cardTokenId: string;
 }): Promise<void> {
-  if (!hasRealMercadoPagoToken() || params.preapprovalId.startsWith("SANDBOX-")) {
-    return;
-  }
+  if (canSimulateFixedEnrollment() && params.preapprovalId.startsWith("SANDBOX-")) return;
+  if (!hasRealMercadoPagoToken()) throw new Error("No se pudo actualizar el medio de pago en Mercado Pago.");
 
   const res = await fetch(
     `https://api.mercadopago.com/preapproval/${encodeURIComponent(params.preapprovalId)}`,

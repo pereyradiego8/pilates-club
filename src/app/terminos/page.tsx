@@ -3,6 +3,8 @@ import { ArrowLeft } from "lucide-react";
 import { formatDateAR } from "@/lib/timezone";
 import { getPublicSiteData } from "@/server/queries/public-site";
 
+export const dynamic = "force-dynamic";
+
 export default async function TerminosPublicPage() {
   const { terms } = await getPublicSiteData();
 
@@ -17,7 +19,7 @@ export default async function TerminosPublicPage() {
           Volver al inicio
         </Link>
         <span className="rounded-pill bg-surface border border-border px-3 py-1 text-xs font-medium text-ink">
-          Versión vigente v{terms.versionNumber}
+          {terms.versionNumber ? `Versión v${terms.versionNumber}` : "Pendiente de publicación"}
         </span>
       </div>
 
@@ -27,9 +29,9 @@ export default async function TerminosPublicPage() {
             Pilates Club ® · Recoleta
           </p>
           <h1 className="text-3xl sm:text-4xl font-serif">{terms.title}</h1>
-          <p className="text-xs text-ink-muted">
+          {terms.publishedAt && <p className="text-xs text-ink-muted">
             Última actualización: {formatDateAR(terms.publishedAt, "d 'de' MMMM 'de' yyyy")}
-          </p>
+          </p>}
         </header>
 
         <div className="whitespace-pre-line text-sm sm:text-base leading-relaxed text-ink">

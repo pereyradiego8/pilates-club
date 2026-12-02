@@ -1,6 +1,7 @@
 import { inngest } from "./client";
 import {
   runExpireUserPacksJob,
+  runGenerateClassSessionsJob,
   runPackExpiryRemindersJob,
   runPreBilling48hNoticeJob,
   runReleaseCheckoutHoldsJob,
@@ -23,6 +24,7 @@ export const expirePacksCronFn = inngest.createFunction(
   { id: "cron-expire-user-packs" },
   { cron: "TZ=America/Argentina/Buenos_Aires 5 0 * * *" },
   async ({ step }) => {
+    await step.run("generate-upcoming-classes", runGenerateClassSessionsJob);
     return await step.run("expire-packs", async () => {
       return await runExpireUserPacksJob();
     });

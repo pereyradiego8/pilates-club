@@ -1,6 +1,6 @@
 "use server";
 
-import { eq } from "drizzle-orm";
+import { and, eq, gt } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { db } from "@/db";
@@ -214,20 +214,23 @@ export async function markVoucherRedeemedAction(voucherId: string) {
     if (!isDatabaseConfigured()) {
       const demo = getDemoState();
       const v = demo.vouchers.find((item) => item.id === voucherId);
-      if (v) {
-        v.status = "REDEEMED";
-        v.redeemedAt = new Date();
+      if (!v || v.status !== "ISSUED" || v.expiresAt <= new Date()) {
+        return { ok: false as const, error: "Este voucher ya no está disponible para canje." };
       }
+      v.status = "REDEEMED";
+      v.redeemedAt = new Date();
       revalidatePath("/admin/operacion");
       revalidatePath("/mi-cuenta");
       return { ok: true as const };
     }
 
     await requireAdminOrStaff();
-    await db
-      .update(addonVouchers)
-      .set({ status: "REDEEMED", redeemedAt: new Date() })
-      .where(eq(addonVouchers.id, voucherId));
+    const now = new Date();
+    const [redeemed] = await db.update(addonVouchers)
+      .set({ status: "REDEEMED", redeemedAt: now })
+      .where(and(eq(addonVouchers.id, voucherId), eq(addonVouchers.status, "ISSUED"), gt(addonVouchers.expiresAt, now)))
+      .returning({ id: addonVouchers.id });
+    if (!redeemed) return { ok: false as const, error: "Este voucher ya no está disponible para canje." };
 
     revalidatePath("/admin/operacion");
     revalidatePath("/mi-cuenta");
@@ -319,9 +322,6 @@ export async function updateMySubscriptionCardAction(params: {
           .replace(/\D/g, "")
           .slice(-4)
           .padStart(4, "8");
-        if (demo.fixedSubscription.status === "PAST_DUE_GRACE") {
-          demo.fixedSubscription.status = "ACTIVE";
-        }
       }
       revalidatePath("/mi-cuenta");
       return { ok: true as const };
@@ -342,19 +342,13 @@ export async function updateMySubscriptionCardAction(params: {
       return { ok: false as const, error: "Suscripción no encontrada." };
     }
 
-    if (sub.mpPreapprovalId) {
-      await updateMpPreapprovalCardToken({
-        preapprovalId: sub.mpPreapprovalId,
-        cardTokenId: params.cardTokenOrLastFour,
-      });
+    if (!sub.mpPreapprovalId) {
+      return { ok: false as const, error: "Esta suscripción todavía no tiene un mandato de débito." };
     }
-
-    if (sub.status === "PAST_DUE_GRACE") {
-      await db
-        .update(fixedSubscriptions)
-        .set({ status: "ACTIVE" })
-        .where(eq(fixedSubscriptions.id, sub.id));
-    }
+    await updateMpPreapprovalCardToken({
+      preapprovalId: sub.mpPreapprovalId,
+      cardTokenId: params.cardTokenOrLastFour,
+    });
 
     revalidatePath("/mi-cuenta");
     return { ok: true as const };

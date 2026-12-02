@@ -43,7 +43,7 @@ export const DEFAULT_HERO_CONTENT: HeroCmsContent = {
   subtitle:
     "Clases de Reformer en grupos reducidos con luz natural, equipamiento de precisión y el acompañamiento cercano de tu Coach en cada movimiento.",
   primaryCta: "Reservar clase",
-  secondaryCta: "Ver packs",
+  secondaryCta: "Ver precios",
   heroImageUrl:
     "https://images.unsplash.com/photo-1518611012118-696072aa579a?auto=format&fit=crop&w=1920&q=85",
 };

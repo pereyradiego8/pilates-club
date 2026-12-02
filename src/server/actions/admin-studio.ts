@@ -1,21 +1,19 @@
 "use server";
 
 import { TZDate } from "@date-fns/tz";
-import { addDays, format } from "date-fns";
-import { and, eq, gte, lte } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { db } from "@/db";
 import {
-  classSessions,
   coaches,
   disciplines,
   events,
   packPlans,
-  scheduleExceptions,
   weeklySchedules,
 } from "@/db/schema";
-import { AR_TIMEZONE, toArgentinaTime } from "@/lib/timezone";
+import { AR_TIMEZONE } from "@/lib/timezone";
+import { closeStudioDay, generateClassSessionsTx, generateUpcomingClassSessions, reopenScheduleException } from "@/server/services/class-schedule";
 import { requireAdminOrStaff } from "./admin-guard";
 
 function slugify(value: string): string {
@@ -182,17 +180,20 @@ export async function createWeeklyScheduleAction(rawInput: unknown) {
     await requireAdminOrStaff();
     const data = weeklyScheduleSchema.parse(rawInput);
 
-    await db.insert(weeklySchedules).values({
-      dayOfWeek: data.dayOfWeek,
-      startTime: `${data.startTime}:00`,
-      durationMinutes: data.durationMinutes,
-      disciplineId: data.disciplineId,
-      coachId: data.coachId,
-      capacity: data.capacity,
-      allowsFixedSlot: data.allowsFixedSlot,
-      isActive: true,
+    await db.transaction(async (tx) => {
+      await tx.insert(weeklySchedules).values({
+        dayOfWeek: data.dayOfWeek,
+        startTime: `${data.startTime}:00`,
+        durationMinutes: data.durationMinutes,
+        disciplineId: data.disciplineId,
+        coachId: data.coachId,
+        capacity: data.capacity,
+        allowsFixedSlot: data.allowsFixedSlot,
+        isActive: true,
+      });
+      await generateClassSessionsTx(tx);
     });
-
+    revalidatePath("/reservar");
     revalidatePath("/admin/estudio");
     return { ok: true as const };
   } catch (err) {
@@ -224,13 +225,8 @@ export async function createHolidayBlockAction(rawInput: unknown) {
     await requireAdminOrStaff();
     const data = exceptionSchema.parse(rawInput);
 
-    await db.insert(scheduleExceptions).values({
-      exceptionDate: data.exceptionDate,
-      weeklyScheduleId: null, // Cierra toda la jornada
-      isCancelled: true,
-      reason: data.reason,
-    });
-
+    await closeStudioDay(data.exceptionDate, data.reason);
+    revalidatePath("/reservar");
     revalidatePath("/admin/estudio");
     return { ok: true as const };
   } catch (err) {
@@ -244,7 +240,8 @@ export async function createHolidayBlockAction(rawInput: unknown) {
 export async function deleteScheduleExceptionAction(id: string) {
   try {
     await requireAdminOrStaff();
-    await db.delete(scheduleExceptions).where(eq(scheduleExceptions.id, id));
+    await reopenScheduleException(id);
+    revalidatePath("/reservar");
     revalidatePath("/admin/estudio");
     return { ok: true as const };
   } catch (err) {
@@ -260,104 +257,13 @@ export async function generateUpcomingClassSessionsAction(daysAhead = 42) {
   try {
     await requireAdminOrStaff();
 
-    const activeSchedules = await db
-      .select()
-      .from(weeklySchedules)
-      .where(eq(weeklySchedules.isActive, true));
-
-    if (activeSchedules.length === 0) {
-      return {
-        ok: false as const,
-        error: "Primero cargá al menos un turno en la grilla horaria semanal.",
-      };
-    }
-
-    const nowAR = toArgentinaTime(new Date());
-    const startWindowUtc = new Date();
-    const endWindowAR = addDays(nowAR, daysAhead);
-
-    const [existingSessions, exceptions] = await Promise.all([
-      db
-        .select({
-          weeklyScheduleId: classSessions.weeklyScheduleId,
-          startsAt: classSessions.startsAt,
-        })
-        .from(classSessions)
-        .where(
-          and(
-            gte(classSessions.startsAt, startWindowUtc),
-            lte(classSessions.startsAt, new Date(endWindowAR.getTime()))
-          )
-        ),
-      db
-        .select()
-        .from(scheduleExceptions)
-        .where(gte(scheduleExceptions.exceptionDate, format(nowAR, "yyyy-MM-dd"))),
-    ]);
-
-    const existingKeys = new Set(
-      existingSessions.map((s) => `${s.weeklyScheduleId ?? "manual"}_${s.startsAt.toISOString()}`)
-    );
-
-    const fullDayCancelledSet = new Set(
-      exceptions
-        .filter((ex) => ex.isCancelled && !ex.weeklyScheduleId)
-        .map((ex) => ex.exceptionDate)
-    );
-
-    const toInsert: Array<typeof classSessions.$inferInsert> = [];
-
-    for (let offset = 0; offset <= daysAhead; offset++) {
-      const targetDayAR = addDays(nowAR, offset);
-      const dateStr = format(targetDayAR, "yyyy-MM-dd");
-      if (fullDayCancelledSet.has(dateStr)) continue;
-
-      const dayOfWeek = targetDayAR.getDay();
-      const matchingSlots = activeSchedules.filter((s) => s.dayOfWeek === dayOfWeek);
-
-      for (const slot of matchingSlots) {
-        const [hourStr, minuteStr] = slot.startTime.split(":");
-        const startsAtAR = new TZDate(
-          targetDayAR.getFullYear(),
-          targetDayAR.getMonth(),
-          targetDayAR.getDate(),
-          Number(hourStr),
-          Number(minuteStr),
-          0,
-          0,
-          AR_TIMEZONE
-        );
-
-        const startsAtUtc = new Date(startsAtAR.getTime());
-        if (startsAtUtc <= startWindowUtc) continue;
-
-        const key = `${slot.id}_${startsAtUtc.toISOString()}`;
-        if (existingKeys.has(key)) continue;
-
-        const endsAtUtc = new Date(startsAtUtc.getTime() + slot.durationMinutes * 60 * 1000);
-
-        toInsert.push({
-          weeklyScheduleId: slot.id,
-          disciplineId: slot.disciplineId,
-          coachId: slot.coachId,
-          startsAt: startsAtUtc,
-          endsAt: endsAtUtc,
-          capacityTotal: slot.capacity,
-          seatsOccupied: 0,
-          status: "SCHEDULED",
-        });
-      }
-    }
-
-    if (toInsert.length > 0) {
-      await db.insert(classSessions).values(toInsert);
-    }
+    const { createdCount } = await generateUpcomingClassSessions(daysAhead);
 
     revalidatePath("/reservar");
     revalidatePath("/admin");
     revalidatePath("/admin/estudio");
 
-    return { ok: true as const, createdCount: toInsert.length };
+    return { ok: true as const, createdCount };
   } catch (err) {
     return {
       ok: false as const,

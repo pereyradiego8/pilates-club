@@ -13,6 +13,7 @@ import {
   computeNextFixedSubscriptionWindow,
   computePackExpirationUtc,
   evaluateSixHourCancellation,
+  firstFixedCycleEndUtc,
   toArgentinaTime,
 } from "@/lib/timezone";
 
@@ -196,8 +197,7 @@ function generateVoucherCode(): string {
   return code;
 }
 
-function buildInitialDemoState(): GlobalDemoState {
-  const now = new Date();
+export function buildDemoSessions(now = new Date()): DemoSessionSlot[] {
   const nowAR = toArgentinaTime(now);
   const hoursSchedule = [8, 9, 10, 12, 17, 18, 19, 20];
   const sessions: DemoSessionSlot[] = [];
@@ -254,6 +254,12 @@ function buildInitialDemoState(): GlobalDemoState {
     });
   }
 
+  return sessions;
+}
+
+function buildInitialDemoState(): GlobalDemoState {
+  const now = new Date();
+  const sessions = buildDemoSessions(now);
   const initialPackPurchasedAt = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
   const initialPackExpiresAt = computePackExpirationUtc(now, 30);
 
@@ -556,8 +562,12 @@ export function demoSimulateOrderApproval(params: {
   addonsSelected?: Array<{ addonId: string; quantity: number }>;
   discountArs: number;
   termsVersion: number;
+  bookingTermsVersion?: number;
   fixedSlotIds?: string[];
 }) {
+  if (params.cartSessionIds.length && params.bookingTermsVersion !== params.termsVersion) {
+    return { ok: false as const, error: "Aceptá los términos de la reserva." };
+  }
   const state = getDemoState();
   const plan = FALLBACK_PACK_PLANS.find((p) => p.id === params.packPlanId);
   if (!plan) return { ok: false as const, error: "Pack inexistente." };
@@ -648,7 +658,7 @@ export function demoSimulateOrderApproval(params: {
   if (params.cartSessionIds.length > 0) {
     demoConfirmBookingsWithPacks({
       classSessionIds: params.cartSessionIds,
-      termsVersion: params.termsVersion,
+      termsVersion: params.bookingTermsVersion!,
     });
   }
 
@@ -656,7 +666,7 @@ export function demoSimulateOrderApproval(params: {
   if (params.fixedSlotIds && params.fixedSlotIds.length > 0) {
     const nowAR = toArgentinaTime(now);
     const anchorDay = nowAR.getDate();
-    const firstEndUtc = computePackExpirationUtc(now, 30);
+    const firstEndUtc = firstFixedCycleEndUtc(now);
     const windowCalc = computeNextFixedSubscriptionWindow({
       currentPeriodEndUtc: firstEndUtc,
       anchorDayOfMonth: anchorDay,

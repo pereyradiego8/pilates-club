@@ -149,7 +149,8 @@ export function BookingExplorerClient({
     null
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [termsAccepted, setTermsAccepted] = useState(false);
+  const [acceptedPurchase, setAcceptedPurchase] = useState("");
+  const [acceptedBooking, setAcceptedBooking] = useState("");
 
   // Estado de Cupón, Upsells Spa y Método de Pago
   const [couponInput, setCouponInput] = useState("");
@@ -221,6 +222,11 @@ export function BookingExplorerClient({
   }, 0);
   const finalCheckoutTotalArs =
     Math.max(0, packPriceArs - discountArs) + addonsTotalArs;
+
+  const bookingKey = JSON.stringify([terms.versionNumber, cartItems.map((item) => item.classSessionId).sort()]);
+  const purchaseKey = JSON.stringify([terms.versionNumber, activePackId, addonQtyMap, appliedCoupon?.code, paymentMethod, finalCheckoutTotalArs]);
+  const bookingAccepted = terms.versionNumber > 0 && acceptedBooking === bookingKey;
+  const purchaseAccepted = terms.versionNumber > 0 && acceptedPurchase === purchaseKey;
 
   const handleApplyCoupon = async () => {
     setCouponFeedback(null);
@@ -298,7 +304,7 @@ export function BookingExplorerClient({
   };
 
   const handleConfirmWithExistingPacks = () => {
-    if (!termsAccepted) return;
+    if (!bookingAccepted) return;
     setToast(null);
 
     startTransition(async () => {
@@ -320,7 +326,7 @@ export function BookingExplorerClient({
   };
 
   const handleProceedToCheckout = async () => {
-    if (!termsAccepted || !activePackId) return;
+    if (!purchaseAccepted || (cartItems.length && !bookingAccepted) || !activePackId) return;
     setToast(null);
 
     const addonsSelected = Object.entries(addonQtyMap)
@@ -340,6 +346,7 @@ export function BookingExplorerClient({
             paymentMethod,
             transferReference: transferRef.trim() || undefined,
             acceptedTermsVersion: terms.versionNumber,
+            acceptedBookingTermsVersion: cartItems.length && bookingAccepted ? terms.versionNumber : undefined,
           }),
         });
         const data = await res.json();
@@ -557,10 +564,11 @@ export function BookingExplorerClient({
       {filteredSessions.length === 0 ? (
         <div className="card-editorial p-10 text-center space-y-2">
           <p className="font-serif text-2xl text-ink">
-            No hay turnos programados con este filtro
+            {sessions.length ? "No hay turnos con este filtro" : "Todavía no hay clases publicadas"}
           </p>
           <p className="text-xs text-ink-muted">
-            Probá seleccionando otro día o explorando otra disciplina o Coach.
+            {sessions.length ? "Probá con otro día, disciplina o Coach." :
+              <Link className="btn-secondary" href="/reservar?demo=1">Ver agenda de ejemplo</Link>}
           </p>
         </div>
       ) : (
@@ -1126,13 +1134,22 @@ export function BookingExplorerClient({
               </div>
 
               {/* Aceptación obligatoria de Términos y Condiciones */}
-              <TermsAcceptanceCheckbox
+              {checkoutMode === "BUY_PACK" && <TermsAcceptanceCheckbox
+                purpose="la compra"
                 versionNumber={terms.versionNumber}
                 title={terms.title}
                 contentMarkdown={terms.contentMarkdown}
-                checked={termsAccepted}
-                onCheckedChange={setTermsAccepted}
-              />
+                checked={purchaseAccepted}
+                onCheckedChange={(checked) => setAcceptedPurchase(checked ? purchaseKey : "")}
+              />}
+              {(checkoutMode === "USE_CREDITS" || cartCount > 0) && <TermsAcceptanceCheckbox
+                purpose="la reserva"
+                versionNumber={terms.versionNumber}
+                title={terms.title}
+                contentMarkdown={terms.contentMarkdown}
+                checked={bookingAccepted}
+                onCheckedChange={(checked) => setAcceptedBooking(checked ? bookingKey : "")}
+              />}
             </div>
 
             <div className="p-6 border-t border-border bg-canvas/60 space-y-2.5">
@@ -1148,7 +1165,7 @@ export function BookingExplorerClient({
                   type="button"
                   disabled={
                     isPending ||
-                    !termsAccepted ||
+                    !bookingAccepted ||
                     cartCount === 0 ||
                     usableCredits < cartCount
                   }
@@ -1168,7 +1185,8 @@ export function BookingExplorerClient({
                   type="button"
                   disabled={
                     isPending ||
-                    !termsAccepted ||
+                    !purchaseAccepted ||
+                    (cartCount > 0 && !bookingAccepted) ||
                     !chosenPackObj ||
                     (paymentMethod === "BANK_TRANSFER" && !transferRef.trim())
                   }

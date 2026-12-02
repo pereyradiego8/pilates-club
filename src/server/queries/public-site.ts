@@ -1,4 +1,4 @@
-import { asc, desc, eq, gte } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte } from "drizzle-orm";
 import { db } from "@/db";
 import {
   checkoutAddons,
@@ -63,152 +63,126 @@ export async function getPublicSiteData() {
         versionNumber: 1,
         title: "Términos y Condiciones y Normas de Pilates Club ®",
         contentMarkdown: INITIAL_TERMS_MARKDOWN,
-        publishedAt: new Date(),
+        publishedAt: null,
       },
     };
   }
 
-  try {
-    const [
-      cmsRows,
-      disciplineRows,
-      coachRows,
-      packRows,
-      eventRows,
-      galleryRows,
-      testimonialRows,
-      faqRows,
-      currentTermsRows,
-    ] = await Promise.all([
-      db.select().from(cmsSections),
-      db
-        .select()
-        .from(disciplines)
-        .where(eq(disciplines.isActive, true))
-        .orderBy(asc(disciplines.sortOrder), asc(disciplines.name)),
-      db
-        .select()
-        .from(coaches)
-        .where(eq(coaches.isActive, true))
-        .orderBy(asc(coaches.sortOrder), asc(coaches.name)),
-      db
-        .select()
-        .from(packPlans)
-        .where(eq(packPlans.isActive, true))
-        .orderBy(asc(packPlans.sessionsCount)),
-      db
-        .select({
-          id: events.id,
-          slug: events.slug,
-          title: events.title,
-          eventType: events.eventType,
-          description: events.description,
-          startsAt: events.startsAt,
-          endsAt: events.endsAt,
-          priceArs: events.priceArs,
-          capacityTotal: events.capacityTotal,
-          seatsSold: events.seatsSold,
-          coverImageUrl: events.coverImageUrl,
-          isPublished: events.isPublished,
-          coachId: events.coachId,
-        })
-        .from(events)
-        .where(eq(events.isPublished, true))
-        .orderBy(asc(events.startsAt)),
-      db
-        .select()
-        .from(galleryItems)
-        .where(eq(galleryItems.isVisible, true))
-        .orderBy(asc(galleryItems.sortOrder)),
-      db
-        .select()
-        .from(testimonials)
-        .where(eq(testimonials.isVisible, true))
-        .orderBy(asc(testimonials.sortOrder)),
-      db
-        .select()
-        .from(faqs)
-        .where(eq(faqs.isVisible, true))
-        .orderBy(asc(faqs.sortOrder)),
-      db
-        .select()
-        .from(termsVersions)
-        .where(eq(termsVersions.isCurrent, true))
-        .limit(1),
-    ]);
+  const [
+    cmsRows,
+    disciplineRows,
+    coachRows,
+    packRows,
+    eventRows,
+    galleryRows,
+    testimonialRows,
+    faqRows,
+    currentTermsRows,
+  ] = await Promise.all([
+    db.select().from(cmsSections),
+    db
+      .select()
+      .from(disciplines)
+      .where(eq(disciplines.isActive, true))
+      .orderBy(asc(disciplines.sortOrder), asc(disciplines.name)),
+    db
+      .select()
+      .from(coaches)
+      .where(eq(coaches.isActive, true))
+      .orderBy(asc(coaches.sortOrder), asc(coaches.name)),
+    db
+      .select()
+      .from(packPlans)
+      .where(eq(packPlans.isActive, true))
+      .orderBy(asc(packPlans.sessionsCount)),
+    db
+      .select({
+        id: events.id,
+        slug: events.slug,
+        title: events.title,
+        eventType: events.eventType,
+        description: events.description,
+        startsAt: events.startsAt,
+        endsAt: events.endsAt,
+        priceArs: events.priceArs,
+        capacityTotal: events.capacityTotal,
+        seatsSold: events.seatsSold,
+        coverImageUrl: events.coverImageUrl,
+        isPublished: events.isPublished,
+        coachId: events.coachId,
+      })
+      .from(events)
+      .where(and(eq(events.isPublished, true), gt(events.startsAt, new Date())))
+      .orderBy(asc(events.startsAt)),
+    db
+      .select()
+      .from(galleryItems)
+      .where(eq(galleryItems.isVisible, true))
+      .orderBy(asc(galleryItems.sortOrder)),
+    db
+      .select()
+      .from(testimonials)
+      .where(eq(testimonials.isVisible, true))
+      .orderBy(asc(testimonials.sortOrder)),
+    db
+      .select()
+      .from(faqs)
+      .where(eq(faqs.isVisible, true))
+      .orderBy(asc(faqs.sortOrder)),
+    db
+      .select()
+      .from(termsVersions)
+      .where(eq(termsVersions.isCurrent, true))
+      .limit(1),
+  ]);
 
-    const cmsMap = new Map(cmsRows.map((r) => [r.sectionKey, r.content]));
-    const coachNameById = new Map(coachRows.map((c) => [c.id, c.name]));
+  const cmsMap = new Map(cmsRows.map((r) => [r.sectionKey, r.content]));
+  const coachNameById = new Map(coachRows.map((c) => [c.id, c.name]));
 
-    const hero = {
-      ...DEFAULT_HERO_CONTENT,
-      ...((cmsMap.get("hero") as Partial<HeroCmsContent>) ?? {}),
-    };
-    const about = {
-      ...DEFAULT_ABOUT_CONTENT,
-      ...((cmsMap.get("about") as Partial<AboutCmsContent>) ?? {}),
-    };
-    const importantInfo = {
-      ...DEFAULT_IMPORTANT_INFO_CONTENT,
-      ...((cmsMap.get("important_info") as Partial<ImportantInfoCmsContent>) ?? {}),
-    };
-    const contactFooter = {
-      ...DEFAULT_CONTACT_FOOTER_CONTENT,
-      ...((cmsMap.get("contact_footer") as Partial<ContactFooterCmsContent>) ?? {}),
-    };
+  const hero = {
+    ...DEFAULT_HERO_CONTENT,
+    ...((cmsMap.get("hero") as Partial<HeroCmsContent>) ?? {}),
+  };
+  const about = {
+    ...DEFAULT_ABOUT_CONTENT,
+    ...((cmsMap.get("about") as Partial<AboutCmsContent>) ?? {}),
+  };
+  const importantInfo = {
+    ...DEFAULT_IMPORTANT_INFO_CONTENT,
+    ...((cmsMap.get("important_info") as Partial<ImportantInfoCmsContent>) ?? {}),
+  };
+  const contactFooter = {
+    ...DEFAULT_CONTACT_FOOTER_CONTENT,
+    ...((cmsMap.get("contact_footer") as Partial<ContactFooterCmsContent>) ?? {}),
+  };
 
-    const mappedEvents = eventRows.map((ev) => ({
-      ...ev,
-      coachName: ev.coachId
-        ? coachNameById.get(ev.coachId) ?? "Equipo Pilates Club ®"
-        : "Equipo Pilates Club ®",
-    }));
+  const mappedEvents = eventRows.map((ev) => ({
+    ...ev,
+    coachName: ev.coachId
+      ? coachNameById.get(ev.coachId) ?? "Equipo Pilates Club ®"
+      : "Equipo Pilates Club ®",
+  }));
 
-    return {
-      isLiveDb: true,
-      hero,
-      about,
-      importantInfo,
-      contactFooter,
-      disciplines:
-        disciplineRows.length > 0 ? disciplineRows : FALLBACK_DISCIPLINES,
-      coaches: coachRows.length > 0 ? coachRows : FALLBACK_COACHES,
-      packs: packRows.length > 0 ? packRows : FALLBACK_PACK_PLANS,
-      events: mappedEvents.length > 0 ? mappedEvents : FALLBACK_EVENTS,
-      gallery: galleryRows.length > 0 ? galleryRows : FALLBACK_GALLERY,
-      testimonials:
-        testimonialRows.length > 0 ? testimonialRows : FALLBACK_TESTIMONIALS,
-      faqs: faqRows.length > 0 ? faqRows : FALLBACK_FAQS,
-      terms: currentTermsRows[0] ?? {
-        versionNumber: 1,
-        title: "Términos y Condiciones y Normas de Pilates Club ®",
-        contentMarkdown: INITIAL_TERMS_MARKDOWN,
-        publishedAt: new Date(),
-      },
-    };
-  } catch (err) {
-    console.warn("Fallback activado en getPublicSiteData:", err);
-    return {
-      isLiveDb: false,
-      hero: DEFAULT_HERO_CONTENT,
-      about: DEFAULT_ABOUT_CONTENT,
-      importantInfo: DEFAULT_IMPORTANT_INFO_CONTENT,
-      contactFooter: DEFAULT_CONTACT_FOOTER_CONTENT,
-      disciplines: FALLBACK_DISCIPLINES,
-      coaches: FALLBACK_COACHES,
-      packs: FALLBACK_PACK_PLANS,
-      events: FALLBACK_EVENTS,
-      gallery: FALLBACK_GALLERY,
-      testimonials: FALLBACK_TESTIMONIALS,
-      faqs: FALLBACK_FAQS,
-      terms: {
-        versionNumber: 1,
-        title: "Términos y Condiciones y Normas de Pilates Club ®",
-        contentMarkdown: INITIAL_TERMS_MARKDOWN,
-        publishedAt: new Date(),
-      },
-    };
-  }
+  return {
+    isLiveDb: true,
+    hero,
+    about,
+    importantInfo,
+    contactFooter,
+    disciplines: disciplineRows,
+    coaches: coachRows,
+    packs: packRows,
+    events: mappedEvents,
+    gallery: galleryRows,
+    testimonials: testimonialRows,
+    faqs: faqRows,
+    terms: currentTermsRows[0] ?? {
+      versionNumber: 0,
+      title: "Términos pendientes de publicación",
+      contentMarkdown: "El estudio todavía no publicó sus términos. La compra y la confirmación de reservas estarán disponibles cuando se publiquen.",
+      publishedAt: null,
+    },
+  };
 }
 
 export async function getAdminWorkspaceData() {

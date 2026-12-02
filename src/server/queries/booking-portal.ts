@@ -1,6 +1,6 @@
 import { TZDate } from "@date-fns/tz";
 import { addDays } from "date-fns";
-import { and, asc, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   addonVouchers,
@@ -21,7 +21,6 @@ import {
   weeklySchedules,
 } from "@/db/schema";
 import {
-  FALLBACK_CHECKOUT_ADDONS,
   FALLBACK_WEEKLY_FIXED_SLOTS,
 } from "@/lib/fallback-data";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
@@ -185,6 +184,8 @@ export async function getBookingExplorerData() {
         .where(
           and(
             eq(userPacks.userId, user.id),
+            or(isNull(userPacks.activatedAt), lte(userPacks.activatedAt, now)),
+            or(isNull(userPacks.expiresAt), gt(userPacks.expiresAt, now)),
             inArray(userPacks.status, ["ACTIVE", "PENDING_FIRST_USE"])
           )
         ),
@@ -254,10 +255,7 @@ export async function getBookingExplorerData() {
     disciplines: publicData.disciplines,
     coaches: publicData.coaches,
     packs: publicData.packs,
-    addons:
-      activeAddons.length > 0
-        ? activeAddons
-        : FALLBACK_CHECKOUT_ADDONS.filter((a) => a.isActive),
+    addons: activeAddons,
     terms: publicData.terms,
     sessions,
   };
@@ -556,13 +554,10 @@ export async function getAlumnaPortalData() {
     })),
     fixedSubscription: formattedSub,
     fixedEligiblePacks: publicData.packs.filter((p) => p.supportsFixedSchedule),
-    weeklyFixedOptions:
-      weeklySlotRows.length > 0
-        ? weeklySlotRows.map((w) => ({
-            ...w,
-            startTime: w.startTime.slice(0, 5),
-          }))
-        : FALLBACK_WEEKLY_FIXED_SLOTS,
+    weeklyFixedOptions: weeklySlotRows.map((w) => ({
+      ...w,
+      startTime: w.startTime.slice(0, 5),
+    })),
     terms: publicData.terms,
   };
 }
@@ -579,7 +574,6 @@ export async function getVoucherByCode(code: string) {
       addonTitle: found.addonTitle,
       partnerName: found.partnerName,
       conditionsText: found.conditionsText,
-      studentName: found.studentName,
       status: found.status,
       expiresAtIso: found.expiresAt.toISOString(),
       createdAtIso: found.createdAt.toISOString(),
@@ -595,11 +589,9 @@ export async function getVoucherByCode(code: string) {
       addonTitle: checkoutAddons.title,
       partnerName: checkoutAddons.partnerName,
       conditionsText: checkoutAddons.conditionsText,
-      studentName: users.fullName,
     })
     .from(addonVouchers)
     .innerJoin(checkoutAddons, eq(addonVouchers.addonId, checkoutAddons.id))
-    .innerJoin(users, eq(addonVouchers.userId, users.id))
     .where(eq(addonVouchers.voucherCode, cleanCode))
     .limit(1);
 

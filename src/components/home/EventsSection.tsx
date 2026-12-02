@@ -1,4 +1,3 @@
-import Link from "next/link";
 import { Calendar } from "lucide-react";
 import { formatCurrencyARS, formatDateAR, formatTimeAR } from "@/lib/timezone";
 
@@ -24,7 +23,18 @@ const EVENT_TYPE_LABEL: Record<string, string> = {
   SPECIAL: "Experiencia especial",
 };
 
-export function EventsSection({ events }: { events: PublicEventItem[] }) {
+export function EventsSection({ events, whatsappLink, isDemo }: {
+  events: PublicEventItem[];
+  whatsappLink: string;
+  isDemo: boolean;
+}) {
+  let contactUrl: URL | undefined;
+  try {
+    const url = new URL(whatsappLink);
+    if (url.protocol === "https:" && ["wa.me", "api.whatsapp.com"].includes(url.hostname)) contactUrl = url;
+  } catch {
+    // El contacto se puede editar o dejar vacío desde el CMS.
+  }
   if (events.length === 0) return null;
 
   return (
@@ -47,6 +57,9 @@ export function EventsSection({ events }: { events: PublicEventItem[] }) {
         {events.map((ev) => {
           const remaining = Math.max(0, ev.capacityTotal - ev.seatsSold);
           const isSoldOut = remaining === 0;
+
+          const inquiry = contactUrl && new URL(contactUrl);
+          inquiry?.searchParams.set("text", `Hola, quiero consultar por ${ev.title} del ${formatDateAR(ev.startsAt)} a las ${formatTimeAR(ev.startsAt)}.`);
 
           return (
             <article
@@ -116,14 +129,14 @@ export function EventsSection({ events }: { events: PublicEventItem[] }) {
                   <span className="inline-flex items-center justify-center min-h-[42px] px-5 rounded-pill bg-status-soldoutBg text-status-soldout text-xs font-semibold cursor-not-allowed">
                     Cupo completo
                   </span>
-                ) : (
-                  <Link
-                    href={`/reservar?evento=${ev.slug}`}
+                ) : inquiry && !isDemo ? (
+                  <a
+                    href={inquiry.toString()}
                     className="btn-primary !min-h-[42px] !px-5 text-xs"
                   >
-                    Inscribirme
-                  </Link>
-                )}
+                    Consultar inscripción
+                  </a>
+                ) : isDemo ? <span className="text-xs text-ink-muted">Evento de ejemplo</span> : null}
               </div>
             </article>
           );

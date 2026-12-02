@@ -1,5 +1,7 @@
 "use client";
 
+import { voucherStatusLabel } from "@/lib/vouchers";
+
 import { useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -285,9 +287,9 @@ export function AdminOperationsClient({
                   >
                     Ver comprobante
                   </Link>
-                  {v.status === "REDEEMED" ? (
+                  {voucherStatusLabel(v.status, v.expiresAtIso) !== "Disponible" ? (
                     <span className="rounded-pill bg-canvas border border-border px-3 py-1 font-semibold text-ink-muted">
-                      Canjeado
+                      {voucherStatusLabel(v.status, v.expiresAtIso)}
                     </span>
                   ) : (
                     <button
@@ -295,10 +297,8 @@ export function AdminOperationsClient({
                       disabled={isPending}
                       onClick={() =>
                         startTransition(async () => {
-                          await markVoucherRedeemedAction(v.id);
-                          setFeedback(
-                            `Voucher ${v.voucherCode} marcado como canjeado.`
-                          );
+                          const result = await markVoucherRedeemedAction(v.id);
+                          setFeedback(result.ok ? `Voucher ${v.voucherCode} canjeado.` : result.error);
                         })
                       }
                       className="btn-secondary !min-h-[34px] !px-3.5 text-xs"

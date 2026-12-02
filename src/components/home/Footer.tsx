@@ -96,7 +96,7 @@ export function Footer({
                 href="/terminos"
                 className="underline underline-offset-4 text-xs text-[#F5F4F0]/75 hover:text-white"
               >
-                Términos y Condiciones (v{termsVersionNumber})
+                Términos y Condiciones{termsVersionNumber > 0 ? ` (v${termsVersionNumber})` : ""}
               </Link>
             </li>
             <li>

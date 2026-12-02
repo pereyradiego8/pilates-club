@@ -1,9 +1,11 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, CheckCircle2, Sparkles } from "lucide-react";
+import { ArrowLeft, Sparkles } from "lucide-react";
+import { voucherStatusLabel } from "@/lib/vouchers";
 import { formatDateAR } from "@/lib/timezone";
 import { getVoucherByCode } from "@/server/queries/booking-portal";
 
+export const metadata = { robots: { index: false, follow: false }, referrer: "no-referrer" } as const;
 export const dynamic = "force-dynamic";
 
 export default async function VoucherDetailPage({
@@ -18,7 +20,7 @@ export default async function VoucherDetailPage({
     notFound();
   }
 
-  const isRedeemed = voucher.status === "REDEEMED";
+  const statusLabel = voucherStatusLabel(voucher.status, voucher.expiresAtIso);
 
   return (
     <main className="min-h-dvh bg-canvas flex flex-col items-center justify-center px-4 py-12">
@@ -55,27 +57,15 @@ export default async function VoucherDetailPage({
               <span className="text-[11px] uppercase tracking-widest text-ink-muted block">
                 Código único de canje
               </span>
-              <span className="font-mono text-2xl font-bold tracking-wider text-ink">
+              <span className="break-all font-mono text-lg font-bold tracking-wider text-ink">
                 {voucher.voucherCode}
               </span>
             </div>
 
             <div className="grid grid-cols-2 gap-4 text-xs border-y border-border py-4">
               <div>
-                <span className="text-ink-muted block">Titular</span>
-                <strong className="text-ink">{voucher.studentName}</strong>
-              </div>
-              <div>
                 <span className="text-ink-muted block">Estado</span>
-                {isRedeemed ? (
-                  <span className="inline-flex items-center gap-1 font-semibold text-ink-muted">
-                    <CheckCircle2 className="h-3.5 w-3.5" /> Canjeado
-                  </span>
-                ) : (
-                  <span className="font-semibold text-status-available">
-                    Vigente para usar
-                  </span>
-                )}
+                <strong>{statusLabel}</strong>
               </div>
               <div className="col-span-2">
                 <span className="text-ink-muted block">Válido hasta</span>

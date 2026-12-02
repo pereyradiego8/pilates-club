@@ -18,6 +18,7 @@ function SimuladorContent() {
   const totalArs = Number(searchParams.get("totalArs") ?? "0");
   const discountArs = Number(searchParams.get("discountArs") ?? "0");
   const termsVersion = Number(searchParams.get("termsVersion") ?? "1");
+  const bookingTermsVersion = Number(searchParams.get("bookingTerms"));
   const cartParam = searchParams.get("cart");
   const addonsParam = searchParams.get("addons");
   const fixedSlotsParam = searchParams.get("fixedSlots");
@@ -54,6 +55,7 @@ function SimuladorContent() {
           fixedSlotIds,
           discountArs,
           termsVersion,
+          bookingTermsVersion,
         }),
       });
       const data = await res.json();

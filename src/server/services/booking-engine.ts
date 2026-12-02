@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { db, type DbTransaction } from "@/db";
 import {
@@ -31,12 +32,7 @@ import {
 } from "./notifications";
 
 function generateUniqueVoucherCode(): string {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let suffix = "";
-  for (let i = 0; i < 5; i++) {
-    suffix += alphabet[Math.floor(Math.random() * alphabet.length)];
-  }
-  return `PC-SPA-${suffix}`;
+  return `PC-SPA-${randomBytes(12).toString("hex").toUpperCase()}`;
 }
 
 async function consumeCreditsFromUserPacksTx(
@@ -54,6 +50,7 @@ async function consumeCreditsFromUserPacksTx(
     WHERE user_id = ${params.userId}::uuid
       AND status IN ('ACTIVE', 'PENDING_FIRST_USE')
       AND sessions_remaining > 0
+      AND (activated_at IS NULL OR activated_at <= NOW())
       AND (expires_at IS NULL OR expires_at > NOW())
     ORDER BY
       CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END ASC,

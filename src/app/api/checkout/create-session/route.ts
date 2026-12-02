@@ -19,15 +19,11 @@ import {
 import { FALLBACK_PACK_PLANS } from "@/lib/fallback-data";
 import {
   createMpCheckoutPreference,
-  createMpPreapprovalMandate,
+  canSimulateFixedEnrollment,
   hasRealMercadoPagoToken,
 } from "@/lib/mercadopago";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import {
-  computeNextFixedSubscriptionWindow,
-  computePackExpirationUtc,
-  toArgentinaTime,
-} from "@/lib/timezone";
+import { toArgentinaTime } from "@/lib/timezone";
 import { recordLegalTermsAcceptance } from "@/server/actions/terms";
 import {
   demoCreateBankTransferOrder,
@@ -55,6 +51,11 @@ const createCheckoutSchema = z.object({
   paymentMethod: z.enum(["MERCADOPAGO", "BANK_TRANSFER"]).default("MERCADOPAGO"),
   transferReference: z.string().trim().optional(),
   acceptedTermsVersion: z.number().int().positive(),
+  acceptedBookingTermsVersion: z.number().int().positive().optional(),
+}).refine((input) => (!input.cartSessionIds.length && !input.fixedSlotIds.length) ||
+  input.acceptedBookingTermsVersion === input.acceptedTermsVersion, {
+  message: "Aceptá también los términos de la reserva antes de continuar.",
+  path: ["acceptedBookingTermsVersion"],
 });
 
 export async function POST(request: Request) {
@@ -75,6 +76,10 @@ export async function POST(request: Request) {
       );
     }
 
+    if (parsed.fixedSlotIds.length && !canSimulateFixedEnrollment()) {
+      return NextResponse.json({ error: "Las nuevas adhesiones a horario fijo todavía no están habilitadas." }, { status: 409 });
+    }
+
     if (process.env.NODE_ENV === "production" && !isDatabaseConfigured()) {
       return NextResponse.json(
         { error: "El checkout productivo no está disponible: falta configurar la base de datos." },
@@ -88,6 +93,9 @@ export async function POST(request: Request) {
     if (!isDatabaseConfigured()) {
       const demo = getDemoState();
       const plan = FALLBACK_PACK_PLANS.find((p) => p.id === parsed.packPlanId);
+      if (parsed.acceptedTermsVersion !== 1) {
+        return NextResponse.json({ error: "Revisá la versión vigente de los términos de la demo." }, { status: 400 });
+      }
       if (!plan) {
         return NextResponse.json({ error: "Pack no encontrado." }, { status: 404 });
       }
@@ -140,6 +148,7 @@ export async function POST(request: Request) {
       simUrl.searchParams.set("totalArs", String(finalTotalArs));
       simUrl.searchParams.set("discountArs", String(discountArs));
       simUrl.searchParams.set("termsVersion", String(parsed.acceptedTermsVersion));
+      if (parsed.acceptedBookingTermsVersion) simUrl.searchParams.set("bookingTerms", String(parsed.acceptedBookingTermsVersion));
       if (parsed.cartSessionIds.length > 0) {
         simUrl.searchParams.set("cart", parsed.cartSessionIds.join(","));
       }
@@ -416,13 +425,17 @@ export async function POST(request: Request) {
         })
         .returning();
 
-      let createdSubscriptionId: string | null = null;
-
       if (isFixedSubscriptionInit) {
         const nowAR = toArgentinaTime(new Date());
+        const subId = crypto.randomUUID();
+        const bookingConsent = await recordLegalTermsAcceptance(tx, {
+          userId: user.id, acceptedTermsVersionNumber: parsed.acceptedBookingTermsVersion!,
+          contextType: "BOOKING_CONFIRM", referenceId: subId,
+        });
         const [sub] = await tx
           .insert(fixedSubscriptions)
           .values({
+            id: subId,
             userId: user.id,
             packPlanId: plan.id,
             mpPayerEmail: user.email ?? "",
@@ -430,13 +443,11 @@ export async function POST(request: Request) {
             recurringAmountArs: plan.priceArs,
             billingLeadDays: 10,
             anchorDayOfMonth: nowAR.getDate(),
-            termsVersionId: legalMeta.termsVersionId,
-            termsVersion: legalMeta.termsVersion,
-            termsAcceptedAt: legalMeta.termsAcceptedAt,
+            termsVersionId: bookingConsent.termsVersionId,
+            termsVersion: bookingConsent.termsVersion,
+            termsAcceptedAt: bookingConsent.termsAcceptedAt,
           })
           .returning();
-
-        createdSubscriptionId = sub.id;
 
         await tx.insert(fixedSubscriptionSlots).values(
           parsed.fixedSlotIds.map((slotId) => ({
@@ -570,14 +581,21 @@ export async function POST(request: Request) {
         const holdExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
         const batchId = crypto.randomUUID();
 
+        const bookingConsent = await recordLegalTermsAcceptance(tx, {
+          userId: user.id,
+          acceptedTermsVersionNumber: parsed.acceptedBookingTermsVersion!,
+          contextType: "BOOKING_CONFIRM",
+          referenceId: batchId,
+        });
+
         await tx.insert(bookingBatches).values({
           id: batchId,
           userId: user.id,
           orderId: createdOrder.id,
           totalClasses: lockedSessions.length,
-          termsVersionId: legalMeta.termsVersionId,
-          termsVersion: legalMeta.termsVersion,
-          termsAcceptedAt: legalMeta.termsAcceptedAt,
+          termsVersionId: bookingConsent.termsVersionId,
+          termsVersion: bookingConsent.termsVersion,
+          termsAcceptedAt: bookingConsent.termsAcceptedAt,
         });
 
         for (const sess of lockedSessions) {
@@ -587,8 +605,8 @@ export async function POST(request: Request) {
             classSessionId: sess.id,
             status: "PENDING_PAYMENT_HOLD",
             holdExpiresAt,
-            termsVersion: legalMeta.termsVersion,
-            termsAcceptedAt: legalMeta.termsAcceptedAt,
+            termsVersion: bookingConsent.termsVersion,
+            termsAcceptedAt: bookingConsent.termsAcceptedAt,
           });
 
           await tx
@@ -606,7 +624,6 @@ export async function POST(request: Request) {
         plan,
         netPackArs,
         verifiedAddons,
-        createdSubscriptionId,
       };
     });
 
@@ -618,35 +635,6 @@ export async function POST(request: Request) {
     }
 
     if (hasRealMercadoPagoToken()) {
-      // Si es Horario Fijo sin extras/carrito puntual, podemos enviar directo al mandato Preapproval,
-      // o cobrar Ciclo 1 + crear mandato programado a -10 días.
-      if (
-        checkoutTx.createdSubscriptionId &&
-        checkoutTx.verifiedAddons.length === 0
-      ) {
-        const cycle1End = computePackExpirationUtc(new Date(), 30);
-        const nowAR = toArgentinaTime(new Date());
-        const nextWin = computeNextFixedSubscriptionWindow({
-          currentPeriodEndUtc: cycle1End,
-          anchorDayOfMonth: nowAR.getDate(),
-          billingLeadDays: 10,
-        });
-
-        const mandate = await createMpPreapprovalMandate({
-          subscriptionId: checkoutTx.createdSubscriptionId,
-          payerEmail: user.email ?? "",
-          reason: `Pilates Club ® · Horario Fijo (${checkoutTx.plan.name})`,
-          recurringAmountArs: checkoutTx.plan.priceArs,
-          nextBillingDateUtc: nextWin.scheduledBillingAtUtc,
-          appUrl,
-        });
-
-        await db
-          .update(fixedSubscriptions)
-          .set({ mpPreapprovalId: mandate.id })
-          .where(eq(fixedSubscriptions.id, checkoutTx.createdSubscriptionId));
-      }
-
       const mpItems = [
         {
           id: checkoutTx.plan.id,
@@ -714,12 +702,16 @@ export async function PUT(request: Request) {
 
   if (!isDatabaseConfigured()) {
     const demo = getDemoState();
+    if (body.termsVersion !== 1 || ((body.cartSessionIds?.length || body.fixedSlotIds?.length) && body.bookingTermsVersion !== 1)) {
+      return NextResponse.json({ error: "Volvé a aceptar los términos vigentes." }, { status: 400 });
+    }
     const res = demoSimulateOrderApproval({
       packPlanId: body.packPlanId,
       cartSessionIds: body.cartSessionIds ?? [],
       addonsSelected: body.addonsSelected ?? [],
       discountArs: Number(body.discountArs ?? 0),
-      termsVersion: Number(body.termsVersion ?? 1),
+      termsVersion: body.termsVersion,
+      bookingTermsVersion: body.bookingTermsVersion,
       fixedSlotIds: body.fixedSlotIds ?? [],
     });
     if (!res.ok) {

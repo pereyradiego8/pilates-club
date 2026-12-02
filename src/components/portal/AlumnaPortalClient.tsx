@@ -1,5 +1,7 @@
 "use client";
 
+import { voucherStatusLabel } from "@/lib/vouchers";
+
 import { useState, useTransition } from "react";
 import Link from "next/link";
 import {
@@ -44,6 +46,7 @@ const DAY_NAMES = [
 ];
 
 interface PortalProps {
+  canSimulateFixedEnrollment: boolean;
   initialBanner?: string | null;
   initialTab?: "RESERVAS" | "PACKS" | "FIJO" | "COMPRAS" | "WHATSAPP";
   data: {
@@ -146,6 +149,7 @@ interface PortalProps {
 
 export function AlumnaPortalClient({
   data,
+  canSimulateFixedEnrollment,
   initialBanner,
   initialTab = "RESERVAS",
 }: PortalProps) {
@@ -167,7 +171,12 @@ export function AlumnaPortalClient({
       ""
   );
   const [chosenFixedSlotIds, setChosenFixedSlotIds] = useState<string[]>([]);
-  const [fixedTermsAccepted, setFixedTermsAccepted] = useState(false);
+  const [purchaseConsent, setPurchaseConsent] = useState("");
+  const [slotConsent, setSlotConsent] = useState("");
+  const fixedPurchaseKey = JSON.stringify([fixedPackId, data.terms.versionNumber]);
+  const fixedBookingKey = JSON.stringify([fixedPackId, [...chosenFixedSlotIds].sort(), data.terms.versionNumber]);
+  const fixedTermsAccepted = data.terms.versionNumber > 0 && purchaseConsent === fixedPurchaseKey;
+  const fixedBookingAccepted = data.terms.versionNumber > 0 && slotConsent === fixedBookingKey;
   const [newCardInput, setNewCardInput] = useState("");
 
   // Estado formulario WhatsApp & perfil
@@ -207,7 +216,7 @@ export function AlumnaPortalClient({
   };
 
   const handleStartFixedSubscription = () => {
-    if (!selectedFixedPackObj || !fixedTermsAccepted) return;
+    if (!selectedFixedPackObj || !fixedTermsAccepted || !fixedBookingAccepted) return;
     startTransition(async () => {
       const res = await fetch("/api/checkout/create-session", {
         method: "POST",
@@ -217,6 +226,7 @@ export function AlumnaPortalClient({
           fixedSlotIds: chosenFixedSlotIds,
           paymentMethod: "MERCADOPAGO",
           acceptedTermsVersion: data.terms.versionNumber,
+          acceptedBookingTermsVersion: data.terms.versionNumber,
         }),
       });
       const json = await res.json();
@@ -698,6 +708,12 @@ export function AlumnaPortalClient({
                 )}
               </div>
             </div>
+          ) : !canSimulateFixedEnrollment ? (
+            <div className="card-editorial p-5 space-y-3">
+              <h2 className="font-serif text-2xl">Mi horario fijo</h2>
+              <p>Las nuevas adhesiones a débito automático todavía no están habilitadas.</p>
+              <Link href="/reservar?demo=1" className="btn-secondary">Probar la agenda de ejemplo</Link>
+            </div>
           ) : (
             <div className="card-editorial p-6 sm:p-8 space-y-6 max-w-3xl">
               <div className="space-y-2">
@@ -796,15 +812,24 @@ export function AlumnaPortalClient({
                 versionNumber={data.terms.versionNumber}
                 title={data.terms.title}
                 contentMarkdown={data.terms.contentMarkdown}
+                purpose="la compra"
                 checked={fixedTermsAccepted}
-                onCheckedChange={setFixedTermsAccepted}
+                onCheckedChange={(checked) => setPurchaseConsent(checked ? fixedPurchaseKey : "")}
+              />
+              <TermsAcceptanceCheckbox
+                versionNumber={data.terms.versionNumber}
+                title={data.terms.title}
+                contentMarkdown={data.terms.contentMarkdown}
+                purpose="la reserva"
+                checked={fixedBookingAccepted}
+                onCheckedChange={(checked) => setSlotConsent(checked ? fixedBookingKey : "")}
               />
 
               <button
                 type="button"
                 disabled={
                   isPending ||
-                  !fixedTermsAccepted ||
+                  !fixedTermsAccepted || !fixedBookingAccepted ||
                   chosenFixedSlotIds.length !== requiredWeeklySlots
                 }
                 onClick={handleStartFixedSubscription}
@@ -851,7 +876,7 @@ export function AlumnaPortalClient({
                       </p>
                       <p className="text-[11px] text-ink-muted">
                         Válido hasta {formatDateAR(v.expiresAtIso, "d MMM yyyy")} ·{" "}
-                        {v.status === "REDEEMED" ? "Canjeado" : "Disponible"}
+                        {voucherStatusLabel(v.status, v.expiresAtIso)}
                       </p>
                     </div>
                     <Link
@@ -1029,14 +1054,11 @@ export function AlumnaPortalClient({
 
             {cancelPreview.recoversSession ? (
               <div className="rounded-xl bg-status-availableBg border border-status-available/30 p-4 text-xs text-status-available leading-relaxed">
-                Faltan <strong>{cancelPreview.hoursBeforeStart} horas</strong>{" "}
-                (más de 6 horas). <strong>No perdés tu sesión:</strong> volverá automáticamente a quedar disponible a favor en tu pack para que vuelvas a agendarla. Recordá que no se realizan devoluciones de dinero.
+                Faltan <strong>6 horas o más</strong>. Si cancelás, recuperás la sesión en tu pack. No hay devolución de dinero.
               </div>
             ) : (
               <div className="rounded-xl bg-status-soldoutBg border border-status-soldout/40 p-4 text-xs text-status-soldout leading-relaxed">
-                Faltan <strong>{cancelPreview.hoursBeforeStart} horas</strong>{" "}
-                (menos de 6 horas). Según la política del estudio, la cancelación fuera de término{" "}
-                <strong>hace perder la sesión automáticamente</strong> y no admite devolución de dinero.
+                Faltan <strong>menos de 6 horas</strong>. Si cancelás, perdés la sesión. No hay devolución de dinero.
               </div>
             )}
 
@@ -1063,7 +1085,7 @@ export function AlumnaPortalClient({
                     }
                     setFeedback(
                       res.recoveredSession
-                        ? "Reserva cancelada con +6 hs: la sesión ya quedó acreditada nuevamente en tu pack."
+                        ? "Cancelaste con al menos 6 horas de anticipación. Recuperaste la sesión en tu pack."
                         : "Reserva cancelada con menos de 6 hs: el lugar fue liberado y la sesión quedó consumida."
                     );
                   })

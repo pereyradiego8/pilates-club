@@ -16,6 +16,7 @@ import {
 import { AR_TIMEZONE, toArgentinaTime } from "@/lib/timezone";
 import { getDemoState } from "@/server/demo/local-demo-store";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
+import { generateUpcomingClassSessions } from "./class-schedule";
 import { runFixedSubscriptionsCutoffSweep } from "./fixed-subscriptions-engine";
 import {
   sendPackExpiringReminder,
@@ -333,8 +334,12 @@ export async function runUpcomingClassRemindersJob() {
   return { sentCount };
 }
 
+export async function runGenerateClassSessionsJob() {
+  return isDatabaseConfigured() ? generateUpcomingClassSessions() : { createdCount: 0 };
+}
+
 export async function runAllDailyJobsBundle() {
-  const [holds, expiredPacks, subsCutoff, expiryRem, debitRem] =
+  const [holds, expiredPacks, subsCutoff, expiryRem, debitRem, schedule] =
     await Promise.all([
       runReleaseCheckoutHoldsJob(),
       runExpireUserPacksJob(),
@@ -343,6 +348,7 @@ export async function runAllDailyJobsBundle() {
         : Promise.resolve({ processedCount: 0 }),
       runPackExpiryRemindersJob(),
       runPreBilling48hNoticeJob(),
+      runGenerateClassSessionsJob(),
     ]);
 
   return {
@@ -351,5 +357,6 @@ export async function runAllDailyJobsBundle() {
     subsCutoff,
     expiryRem,
     debitRem,
+    schedule,
   };
 }

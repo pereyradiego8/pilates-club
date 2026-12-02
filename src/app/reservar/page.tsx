@@ -1,5 +1,9 @@
 import Link from "next/link";
 import { ArrowLeft, User } from "lucide-react";
+import { FALLBACK_PACK_PLANS } from "@/lib/fallback-data";
+import { DemoAgenda } from "@/components/booking/DemoAgenda";
+import { buildDemoSessions } from "@/server/demo/local-demo-store";
+import { isDatabaseConfigured } from "@/server/queries/public-site";
 import { BookingExplorerClient } from "@/components/booking/BookingExplorerClient";
 import { getBookingExplorerData } from "@/server/queries/booking-portal";
 
@@ -13,10 +17,28 @@ export default async function ReservarPage({
     coach?: string;
     disciplina?: string;
     pack?: string;
+    demo?: string;
   }>;
 }) {
   const params = await searchParams;
-  const explorerData = await getBookingExplorerData();
+  const preview =
+    params.demo === "1" ||
+    (!isDatabaseConfigured() && process.env.NODE_ENV === "production");
+  const explorerData = preview ? null : await getBookingExplorerData();
+  const demoPack = preview
+    ? FALLBACK_PACK_PLANS.find((pack) => pack.id === params.pack)
+    : undefined;
+  const samples = preview
+    ? buildDemoSessions().map((s) => ({
+        id: s.id,
+        discipline: s.disciplineName,
+        disciplineSlug: s.disciplineSlug,
+        coach: s.coachName,
+        coachSlug: s.coachSlug,
+        start: s.startsAt.toISOString(),
+        free: s.capacityTotal - s.seatsOccupied,
+      }))
+    : [];
 
   return (
     <div className="min-h-dvh bg-canvas flex flex-col">
@@ -39,27 +61,45 @@ export default async function ReservarPage({
             className="inline-flex items-center gap-1.5 rounded-pill border border-border bg-surface px-3.5 py-1.5 text-xs font-medium text-ink hover:border-ink/40"
           >
             <User className="h-3.5 w-3.5" />
-            Mi cuenta ({explorerData.usableCredits})
+            Mi cuenta
+            {explorerData?.isAuthenticated
+              ? ` (${explorerData.usableCredits})`
+              : ""}
           </Link>
         </div>
       </header>
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-8 py-8">
-        <BookingExplorerClient
-          initialMode={params.modo === "coach" ? "COACH" : "DISCIPLINE"}
-          initialDisciplineSlug={params.disciplina ?? null}
-          initialCoachSlug={params.coach ?? null}
-          initialPackId={params.pack ?? null}
-          isLiveDb={explorerData.isLiveDb}
-          isAuthenticated={explorerData.isAuthenticated}
-          usableCredits={explorerData.usableCredits}
-          disciplines={explorerData.disciplines}
-          coaches={explorerData.coaches}
-          packs={explorerData.packs}
-          addons={explorerData.addons}
-          terms={explorerData.terms}
-          sessions={explorerData.sessions}
-        />
+        {explorerData ? (
+          <BookingExplorerClient
+            initialMode={params.modo === "coach" ? "COACH" : "DISCIPLINE"}
+            initialDisciplineSlug={params.disciplina ?? null}
+            initialCoachSlug={params.coach ?? null}
+            initialPackId={params.pack ?? null}
+            isLiveDb={explorerData.isLiveDb}
+            isAuthenticated={explorerData.isAuthenticated}
+            usableCredits={explorerData.usableCredits}
+            disciplines={explorerData.disciplines}
+            coaches={explorerData.coaches}
+            packs={explorerData.packs}
+            addons={explorerData.addons}
+            terms={explorerData.terms}
+            sessions={explorerData.sessions}
+          />
+        ) : (
+          <DemoAgenda
+            pack={
+              demoPack && {
+                name: demoPack.name,
+                price: demoPack.priceArs,
+                credits: demoPack.sessionsCount,
+              }
+            }
+            sessions={samples}
+            initialCoach={params.coach}
+            initialDiscipline={params.disciplina}
+          />
+        )}
       </main>
     </div>
   );

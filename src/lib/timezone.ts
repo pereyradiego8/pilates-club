@@ -66,6 +66,13 @@ export function evaluateSixHourCancellation(
   };
 }
 
+export function firstFixedCycleEndUtc(startUtc: Date, anchor = toArgentinaTime(startUtc).getDate()) {
+  return computeNextFixedSubscriptionWindow({
+    currentPeriodEndUtc: startUtc,
+    anchorDayOfMonth: anchor,
+  }).nextServiceEndUtc;
+}
+
 /**
  * Calcula el próximo ciclo mensual de horario fijo con clamping seguro (días 29/30/31 en febrero)
  * y programa el débito automático entre 8 y 10 días ANTES del vencimiento del ciclo vigente.

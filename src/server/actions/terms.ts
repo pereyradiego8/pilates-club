@@ -1,7 +1,8 @@
 "use server";
 
 import { createHash } from "crypto";
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, sql } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { z } from "zod";
 import { db, type DbTransaction } from "@/db";
@@ -55,13 +56,14 @@ export async function publishTermsVersionFromAdminAction(rawInput: unknown) {
     .digest("hex");
 
   const result = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('pilates.terms.publish'))`);
     const [latest] = await tx
       .select()
       .from(termsVersions)
       .orderBy(desc(termsVersions.versionNumber))
       .limit(1);
 
-    if (latest && latest.contentSha256 === sha256) {
+    if (latest && latest.contentSha256 === sha256 && latest.title === parsed.data.title) {
       return { unchanged: true, version: latest };
     }
 
@@ -87,6 +89,11 @@ export async function publishTermsVersionFromAdminAction(rawInput: unknown) {
     return { unchanged: false, version: inserted };
   });
 
+  if (!result.unchanged) {
+    revalidatePath("/terminos");
+    revalidatePath("/");
+    revalidatePath("/reservar");
+  }
   return { ok: true as const, ...result };
 }
 
@@ -108,7 +115,8 @@ export async function recordLegalTermsAcceptance(
     .select()
     .from(termsVersions)
     .where(eq(termsVersions.isCurrent, true))
-    .limit(1);
+    .limit(1)
+    .for("share");
 
   if (!currentTerms) {
     throw new Error("Configuración incompleta: no existe versión vigente de Términos.");

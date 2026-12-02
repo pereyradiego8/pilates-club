@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { and, eq, lt, or } from "drizzle-orm";
+import { and, eq, inArray, lt, or } from "drizzle-orm";
 import { db } from "@/db";
 import {
   fixedSubscriptions,
@@ -10,6 +10,7 @@ import {
 import {
   fetchMpAuthorizedPayment,
   fetchMpPaymentById,
+  getMpMandate,
   verifyMercadoPagoWebhookSignature,
 } from "@/lib/mercadopago";
 import { fulfillApprovedOrderTransaction } from "@/server/services/booking-engine";
@@ -61,7 +62,10 @@ export async function POST(request: Request) {
     }
 
     const action = String(rawBody.action ?? "event");
-    const externalEventId = `${topic}:${dataId}:${action}`;
+    const notificationId = rawBody.id;
+    const resourceEvent = `${topic}:${dataId}:${action}`;
+    const externalEventId = typeof notificationId === "number" || typeof notificationId === "string"
+      ? `${resourceEvent}:${notificationId}` : resourceEvent;
     const now = new Date();
     const staleBefore = new Date(now.getTime() - STALE_PROCESSING_WINDOW_MS);
 
@@ -102,7 +106,7 @@ export async function POST(request: Request) {
         // Antes de esta corrección los eventos se marcaban PROCESSED antes
         // de acreditar la orden. Recupera esos casos si MP confirma el pago
         // pero la orden local todavía figura pendiente.
-        let needsLegacyRecovery = false;
+        let needsLegacyRecovery = ["subscription_authorized_payment", "authorized_payment", "subscription_preapproval", "preapproval"].includes(topic);
         if (topic === "payment") {
           const previousPayment = await fetchMpPaymentById(dataId);
           if (
@@ -260,7 +264,13 @@ export async function POST(request: Request) {
       if (sub) {
         const payStatus = authPayment.payment?.status ?? authPayment.status;
         if (payStatus === "approved" || payStatus === "processed") {
-          const paymentId = String(authPayment.payment?.id ?? authPayment.id);
+          if (!authPayment.payment?.id) throw new Error("El débito todavía no tiene un pago confirmado.");
+          const paymentId = String(authPayment.payment.id);
+          const receipt = await fetchMpPaymentById(paymentId);
+          if (receipt.status !== "approved" || receipt.currency_id !== "ARS" ||
+              Number(receipt.transaction_amount) !== sub.recurringAmountArs) {
+            throw new Error("El débito no coincide con el importe aprobado del abono.");
+          }
           const renewed = await db.transaction(async (tx) => {
             return await activateOrRenewFixedSubscriptionTx(tx, {
               subscriptionId: sub.id,
@@ -290,8 +300,18 @@ export async function POST(request: Request) {
           await db
             .update(fixedSubscriptions)
             .set({ status: "PAST_DUE_GRACE" })
-            .where(eq(fixedSubscriptions.id, sub.id));
+            .where(and(eq(fixedSubscriptions.id, sub.id), eq(fixedSubscriptions.status, "ACTIVE")));
         }
+      }
+    }
+
+    if (topic === "subscription_preapproval" || topic === "preapproval") {
+      const mandate = await getMpMandate(dataId);
+      if (mandate.status === "cancelled" || mandate.status === "paused") {
+        await db.update(fixedSubscriptions)
+          .set({ status: "CANCEL_SCHEDULED", cancelRequestedAt: new Date() })
+          .where(and(eq(fixedSubscriptions.mpPreapprovalId, mandate.id),
+            inArray(fixedSubscriptions.status, ["ACTIVE", "PAST_DUE_GRACE"])));
       }
     }
 
