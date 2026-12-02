@@ -1,3 +1,4 @@
+import { providerSetting } from "@/lib/integration-env";
 import { createHmac, timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
@@ -37,7 +38,7 @@ export async function GET(request: Request) {
   const mode = searchParams.get("hub.mode");
   const token = searchParams.get("hub.verify_token");
   const challenge = searchParams.get("hub.challenge");
-  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN;
+  const verifyToken = providerSetting("WHATSAPP", "WHATSAPP_VERIFY_TOKEN");
 
   if (mode === "subscribe" && verifyToken && token === verifyToken) {
     return new Response(challenge ?? "", { status: 200 });
@@ -55,10 +56,10 @@ export async function POST(request: Request) {
   const signatureValid = isValidMetaSignature(
     rawBody,
     request.headers.get("x-hub-signature-256"),
-    process.env.WHATSAPP_APP_SECRET ?? ""
+    providerSetting("WHATSAPP", "WHATSAPP_APP_SECRET") ?? ""
   );
 
-  if (process.env.NODE_ENV === "production" && !signatureValid) {
+  if (!signatureValid) {
     return NextResponse.json(
       { error: "Invalid WhatsApp webhook signature" },
       { status: 401 }
@@ -85,7 +86,7 @@ export async function POST(request: Request) {
   }
 
   if (!isDatabaseConfigured()) {
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ error: "Webhook de WhatsApp sin base configurada." }, { status: 503 });
   }
 
   try {

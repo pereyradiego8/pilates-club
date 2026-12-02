@@ -1,3 +1,4 @@
+import { integrationMode, isStaging, providerSetting } from "@/lib/integration-env";
 import { releaseExpiredCheckoutHolds } from "@/server/services/checkout-holds";
 import { assertCouponCapacity, couponUsage } from "@/server/services/coupon-usage";
 import { NextResponse } from "next/server";
@@ -95,7 +96,17 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Las nuevas adhesiones a horario fijo todavía no están habilitadas." }, { status: 409 });
     }
 
-    if (process.env.NODE_ENV === "production" && !isDatabaseConfigured()) {
+    const paymentMode = integrationMode("MP");
+    const testPayer = process.env.PILATES_TEST_MP_PAYER_EMAIL;
+    if (parsed.paymentMethod === "MERCADOPAGO" && paymentMode !== "mock" && (
+      !hasRealMercadoPagoToken() || !providerSetting("MP", "MP_WEBHOOK_SECRET") ||
+      !process.env.NEXT_PUBLIC_APP_URL?.startsWith("https://") ||
+      (paymentMode === "test" && !testPayer)
+    )) {
+      return NextResponse.json({ error: "Mercado Pago no está configurado para recibir pagos." }, { status: 503 });
+    }
+
+    if ((isStaging() || process.env.NODE_ENV === "production") && !isDatabaseConfigured()) {
       return NextResponse.json(
         { error: "El checkout productivo no está disponible: falta configurar la base de datos." },
         { status: 503 }
@@ -183,18 +194,6 @@ export async function POST(request: Request) {
     // =========================================================================
     // MODO PRODUCTIVO POSTGRESQL TRANSACCIONAL
     // =========================================================================
-    if (
-      process.env.NODE_ENV === "production" &&
-      parsed.paymentMethod === "MERCADOPAGO" &&
-      (!hasRealMercadoPagoToken() ||
-        !(process.env.MP_ACCESS_TOKEN ?? "").startsWith("APP_USR-"))
-    ) {
-      return NextResponse.json(
-        { error: "Mercado Pago no está configurado para recibir pagos. Contactá al estudio." },
-        { status: 503 }
-      );
-    }
-
     const supabase = await createSupabaseServerClient();
     const {
       data: { user },
@@ -399,6 +398,7 @@ export async function POST(request: Request) {
         .insert(orders)
         .values({
           id: orderId,
+          mpPreferenceId: paymentMode === "mock" && parsed.paymentMethod === "MERCADOPAGO" ? `MOCK-${orderId}` : null,
           createdAt: new Date(),
           userId: user.id,
           subtotalArs,
@@ -643,7 +643,7 @@ export async function POST(request: Request) {
       const prefResponse = await createMpCheckoutPreference({
         orderId: checkoutTx.order.id,
         createdAt: checkoutTx.order.createdAt,
-        payerEmail: user.email ?? "",
+        payerEmail: paymentMode === "test" ? testPayer! : (user.email ?? ""),
         items: mpItems,
         appUrl,
       });
@@ -654,8 +654,8 @@ export async function POST(request: Request) {
         .where(eq(orders.id, checkoutTx.order.id));
 
       return NextResponse.json({
-        checkoutUrl: prefResponse.init_point,
-        mode: "MERCADOPAGO_LIVE",
+        checkoutUrl: paymentMode === "test" ? (prefResponse.sandbox_init_point ?? prefResponse.init_point) : prefResponse.init_point,
+        mode: paymentMode === "test" ? "MERCADOPAGO_TEST" : "MERCADOPAGO_LIVE",
       });
     }
 
@@ -685,7 +685,7 @@ export async function POST(request: Request) {
 }
 
 export async function PUT(request: Request) {
-  if (process.env.NODE_ENV === "production") {
+  if (integrationMode("MP") !== "mock" || (isStaging() && !isDatabaseConfigured())) {
     return NextResponse.json(
       { error: "Simulador deshabilitado en producción." },
       { status: 403 }
@@ -757,12 +757,23 @@ export async function PUT(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
+  const supabase = await createSupabaseServerClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  const orderId = z.string().uuid().safeParse(body.orderId);
+  if (!user || !orderId.success) {
+    return NextResponse.json({ error: "Orden simulada no disponible." }, { status: 403 });
+  }
+  const [order] = await db.select({ id: orders.id }).from(orders)
+    .where(and(eq(orders.id, orderId.data), eq(orders.userId, user.id),
+      eq(orders.paymentMethod, "MERCADOPAGO"), eq(orders.mpPreferenceId, `MOCK-${orderId.data}`))).limit(1);
+  if (!order) return NextResponse.json({ error: "Orden simulada no disponible." }, { status: 403 });
+
   const { fulfillApprovedOrderTransaction } = await import(
     "@/server/services/booking-engine"
   );
   await fulfillApprovedOrderTransaction({
-    orderId: body.orderId,
-    mpPaymentId: `SANDBOX-${Date.now()}`,
+    orderId: order.id,
+    mpPaymentId: `SANDBOX-${order.id}`,
     simulateFixedEnrollment: true,
   });
 

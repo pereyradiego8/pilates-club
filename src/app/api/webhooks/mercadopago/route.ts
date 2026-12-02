@@ -1,3 +1,5 @@
+import { providerSetting } from "@/lib/integration-env";
+import { isDatabaseConfigured } from "@/server/queries/public-site";
 import { NextResponse } from "next/server";
 import { and, eq, inArray, lt, or } from "drizzle-orm";
 import { db } from "@/db";
@@ -10,6 +12,7 @@ import {
 } from "@/db/schema";
 import {
   fetchMpAuthorizedPayment,
+  hasRealMercadoPagoToken,
   fetchMpPaymentById,
   getMpMandate,
   verifyMercadoPagoWebhookSignature,
@@ -21,6 +24,10 @@ import { sendPackPurchaseWithSixHourPolicy } from "@/server/services/notificatio
 const STALE_PROCESSING_WINDOW_MS = 10 * 60 * 1000;
 
 export async function POST(request: Request) {
+  const secret = providerSetting("MP", "MP_WEBHOOK_SECRET");
+  if (!secret || !hasRealMercadoPagoToken() || !isDatabaseConfigured()) {
+    return NextResponse.json({ error: "Webhook de Mercado Pago no disponible." }, { status: 503 });
+  }
   let claimedWebhookEventId: string | null = null;
 
   try {
@@ -46,7 +53,7 @@ export async function POST(request: Request) {
 
     const xSignature = request.headers.get("x-signature");
     const xRequestId = request.headers.get("x-request-id");
-    const secret = process.env.MP_WEBHOOK_SECRET ?? "";
+
 
     const signatureValid = verifyMercadoPagoWebhookSignature({
       xSignature,
@@ -55,7 +62,7 @@ export async function POST(request: Request) {
       secret,
     });
 
-    if (process.env.NODE_ENV === "production" && !signatureValid) {
+    if (!signatureValid) {
       return NextResponse.json(
         { error: "Invalid webhook signature" },
         { status: 401 }

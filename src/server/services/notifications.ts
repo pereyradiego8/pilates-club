@@ -1,3 +1,4 @@
+import { integrationMode, providerSetting } from "@/lib/integration-env";
 import { Resend } from "resend";
 import { db } from "@/db";
 import { notificationLogs } from "@/db/schema";
@@ -31,8 +32,8 @@ interface DispatchOmnichannelParams {
 }
 
 function hasLiveWhatsAppConfig(): boolean {
-  const token = process.env.WHATSAPP_ACCESS_TOKEN;
-  const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const token = providerSetting("WHATSAPP", "WHATSAPP_ACCESS_TOKEN");
+  const phoneId = providerSetting("WHATSAPP", "WHATSAPP_PHONE_NUMBER_ID");
   return Boolean(
     token &&
       phoneId &&
@@ -42,7 +43,7 @@ function hasLiveWhatsAppConfig(): boolean {
 }
 
 function hasLiveResendConfig(): boolean {
-  const key = process.env.RESEND_API_KEY;
+  const key = providerSetting("EMAIL", "RESEND_API_KEY");
   return Boolean(key && !key.includes("...") && key.startsWith("re_"));
 }
 
@@ -103,19 +104,32 @@ export async function dispatchOmnichannelNotification(
     return { sent: true, channelUsed: chosenChannel };
   }
 
-  const canUseWhatsApp =
-    Boolean(params.recipientPhoneE164) &&
+  const whatsappMode = integrationMode("WHATSAPP");
+  const emailMode = integrationMode("EMAIL");
+  const whatsappRecipient = whatsappMode === "test"
+    ? process.env.PILATES_TEST_WHATSAPP_TO : params.recipientPhoneE164;
+  const emailRecipient = emailMode === "test" ? process.env.PILATES_TEST_EMAIL_TO : params.recipientEmail;
+  const wantsWhatsApp = Boolean(params.recipientPhoneE164) &&
     (!params.requiresOptIn || params.whatsappOptIn);
 
-  if (canUseWhatsApp && hasLiveWhatsAppConfig()) {
-    const cleanPhone = params.recipientPhoneE164!.replace(/[^0-9]/g, "");
+  async function simulate(channel: "WHATSAPP" | "EMAIL") {
+    const [logged] = await db.insert(notificationLogs).values({
+      userId: params.userId ?? null, channel, templateKey: params.templateKey,
+      dedupKey: params.dedupKey, recipient: "fixture@pilates-staging.invalid",
+      status: "SIMULATED", payload: { subject: params.subject, whatsappBody: params.whatsappBody },
+    }).onConflictDoNothing().returning({ id: notificationLogs.id });
+    return { sent: Boolean(logged), channelUsed: logged ? channel : "DUPLICATE" as const };
+  }
+  if (wantsWhatsApp && whatsappMode === "mock") return simulate("WHATSAPP");
+  if (wantsWhatsApp && whatsappRecipient && hasLiveWhatsAppConfig()) {
+    const cleanPhone = whatsappRecipient.replace(/[^0-9]/g, "");
     try {
       const waRes = await fetch(
-        `https://graph.facebook.com/v21.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,
+        `https://graph.facebook.com/v21.0/${providerSetting("WHATSAPP", "WHATSAPP_PHONE_NUMBER_ID")}/messages`,
         {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
+            Authorization: `Bearer ${providerSetting("WHATSAPP", "WHATSAPP_ACCESS_TOKEN")}`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
@@ -138,7 +152,7 @@ export async function dispatchOmnichannelNotification(
             channel: "WHATSAPP",
             templateKey: params.templateKey,
             dedupKey: params.dedupKey,
-            recipient: params.recipientPhoneE164!,
+            recipient: whatsappRecipient,
             providerMessageId: waJson.messages?.[0]?.id ?? null,
             status: "SENT",
             payload: { body: params.whatsappBody },
@@ -154,19 +168,22 @@ export async function dispatchOmnichannelNotification(
     }
   }
 
+  if (emailMode === "mock") return simulate("EMAIL");
+
   let providerMsgId: string | null = null;
-  if (hasLiveResendConfig()) {
-    const resend = new Resend(process.env.RESEND_API_KEY!);
+  const emailFrom = providerSetting("EMAIL", "EMAIL_FROM");
+  if (emailRecipient && emailFrom && hasLiveResendConfig()) {
+    const resend = new Resend(providerSetting("EMAIL", "RESEND_API_KEY")!);
     const emailRes = await resend.emails.send({
-      from: process.env.EMAIL_FROM ?? "Pilates Club <onboarding@resend.dev>",
-      to: params.recipientEmail,
+      from: emailFrom,
+      to: emailRecipient,
       subject: params.subject,
       html: wrapEditorialEmail(params.subject, params.emailHtmlBody),
     });
     providerMsgId = emailRes.data?.id ?? null;
   }
 
-  if ((params.requireProviderDelivery || params.templateKey === "FIXED_DEBIT_48H_NOTICE") && !providerMsgId) {
+  if (!providerMsgId || !emailRecipient) {
     return { sent: false, channelUsed: "EMAIL" };
   }
 
@@ -177,7 +194,7 @@ export async function dispatchOmnichannelNotification(
       channel: "EMAIL",
       templateKey: params.templateKey,
       dedupKey: params.dedupKey,
-      recipient: params.recipientEmail,
+      recipient: emailRecipient,
       providerMessageId: providerMsgId,
       status: "SENT",
       payload: { subject: params.subject, whatsappBody: params.whatsappBody },

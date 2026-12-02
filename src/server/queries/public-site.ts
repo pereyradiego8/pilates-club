@@ -1,3 +1,4 @@
+import { databaseUrl } from "@/lib/integration-env";
 import { approvedCouponUses } from "@/server/services/coupon-usage";
 import { and, asc, desc, eq, getTableColumns, gt, gte } from "drizzle-orm";
 import { db } from "@/db";
@@ -39,7 +40,7 @@ import {
 import { getDemoState } from "@/server/demo/local-demo-store";
 
 export function isDatabaseConfigured(): boolean {
-  const url = process.env.DATABASE_URL;
+  const url = databaseUrl();
   return Boolean(
     url && !url.includes("xxxx.supabase.co") && !url.includes("postgres.xxxx")
   );

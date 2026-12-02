@@ -1,5 +1,7 @@
 "use server";
 
+import { integrationMode, schedulerMode } from "@/lib/integration-env";
+
 import { TZDate } from "@date-fns/tz";
 import { and, eq, gt } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
@@ -418,6 +420,10 @@ export async function simulateSubscriptionLifecycleEventAction(
 ) {
   try {
     if (eventType === "RUN_ALL_CRONS") {
+      if (schedulerMode() !== "manual") {
+        return { ok: false as const, error: "El disparador manual está deshabilitado." };
+      }
+      await requireAdminOrStaff();
       await runAllDailyJobsBundle();
       await runUpcomingClassRemindersJob();
       revalidatePath("/admin/automatizaciones");
@@ -427,6 +433,10 @@ export async function simulateSubscriptionLifecycleEventAction(
         message:
           "Cron jobs ejecutados: avisos de vencimiento (-7d/-3d), pre-aviso de débito (-48h) y recordatorios de clase enviados.",
       };
+    }
+
+    if (integrationMode("MP") !== "mock") {
+      return { ok: false as const, error: "La simulación de abonos está deshabilitada." };
     }
 
     if (!isDatabaseConfigured()) {
