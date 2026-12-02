@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState, useTransition } from "react";
 import { RefreshCw, Trash2 } from "lucide-react";
 import {
@@ -56,6 +57,7 @@ export function AdminStudioManager({
     id: string;
     exceptionDate: string;
     reason: string | null;
+    occupiedSessions?: number;
   }>;
 }) {
   const [isPending, startTransition] = useTransition();
@@ -474,6 +476,11 @@ export function AdminStudioManager({
               >
                 <span>
                   <strong>{ex.exceptionDate}</strong> · {ex.reason}
+                  {!!ex.occupiedSessions && (
+                    <Link href={`/admin/operacion?fecha=${ex.exceptionDate}`} className="mt-1 block font-semibold text-ink underline">
+                      Revisá {ex.occupiedSessions} {ex.occupiedSessions === 1 ? "turno con reservas" : "turnos con reservas"} en Operación
+                    </Link>
+                  )}
                 </span>
                 <button
                   type="button"
@@ -502,7 +509,11 @@ export function AdminStudioManager({
                   setHolidayDate("");
                   setHolidayReason("");
                 }
-                setMessage(res.ok ? "Feriado bloqueado correctamente." : res.error);
+                setMessage(res.ok
+                  ? res.occupiedSessions > 0
+                    ? "Feriado bloqueado para nuevas reservas. Hay turnos ocupados que requieren revisión en Operación."
+                    : "Feriado bloqueado correctamente."
+                  : res.error);
               });
             }}
             className="space-y-2.5 pt-3 border-t border-border"

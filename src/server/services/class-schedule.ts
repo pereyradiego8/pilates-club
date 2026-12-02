@@ -53,6 +53,7 @@ export function generateUpcomingClassSessions(daysAhead = 42) {
 
 // La marca distingue el cierre por excepción de una cancelación manual anterior.
 const holidayMarker = "schedule_exception";
+export const holidayClosedStatus = "HOLIDAY_CLOSED";
 
 export async function closeStudioDay(date: string, reason: string) {
   return db.transaction(async (tx) => {
@@ -61,11 +62,7 @@ export async function closeStudioDay(date: string, reason: string) {
       SELECT seats_occupied FROM class_sessions WHERE status = 'SCHEDULED' AND starts_at > now()
         AND (starts_at AT TIME ZONE ${AR_TIMEZONE})::date = ${date}::date ORDER BY id FOR UPDATE
     `);
-    if (sessions.some((s) => s.seats_occupied > 0)) {
-      throw new Error(
-        "Hay reservas o cupos retenidos ese día. Revisalos en Operación antes de cerrar la jornada.",
-      );
-    }
+    const occupiedSessions = sessions.filter((session) => session.seats_occupied > 0).length;
     await tx.execute(sql`
       INSERT INTO schedule_exceptions (exception_date, is_cancelled, reason)
       SELECT ${date}::date, true, ${reason} WHERE NOT EXISTS (
@@ -74,10 +71,13 @@ export async function closeStudioDay(date: string, reason: string) {
       )
     `);
     await tx.execute(sql`
-      UPDATE class_sessions SET status = 'CANCELLED', cancel_reason = ${holidayMarker}, lock_version = lock_version + 1
+      UPDATE class_sessions SET
+        status = CASE WHEN seats_occupied > 0 THEN ${holidayClosedStatus} ELSE 'CANCELLED' END,
+        cancel_reason = ${holidayMarker}, lock_version = lock_version + 1
       WHERE status = 'SCHEDULED' AND starts_at > now()
         AND (starts_at AT TIME ZONE ${AR_TIMEZONE})::date = ${date}::date
     `);
+    return { occupiedSessions };
   });
 }
 
@@ -91,7 +91,7 @@ export async function reopenScheduleException(id: string) {
     if (!removed) return;
     await tx.execute(sql`
       UPDATE class_sessions s SET status = 'SCHEDULED', cancel_reason = NULL, lock_version = lock_version + 1
-      WHERE s.cancel_reason = ${holidayMarker} AND s.status = 'CANCELLED' AND s.starts_at > now()
+      WHERE s.cancel_reason = ${holidayMarker} AND s.status IN ('CANCELLED', ${holidayClosedStatus}) AND s.starts_at > now()
         AND (s.starts_at AT TIME ZONE ${AR_TIMEZONE})::date = ${removed.exceptionDate}::date
         AND (s.weekly_schedule_id IS NULL OR EXISTS (SELECT 1 FROM weekly_schedules w WHERE w.id = s.weekly_schedule_id AND w.is_active))
         AND NOT EXISTS (SELECT 1 FROM schedule_exceptions e WHERE e.is_cancelled AND e.exception_date = ${removed.exceptionDate}::date

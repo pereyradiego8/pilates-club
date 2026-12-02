@@ -128,9 +128,15 @@ export function BookingExplorerClient({
     initialCoachSlug ?? coaches[0]?.slug ?? ""
   );
 
+  const matchingSessions = useMemo(() => sessions.filter((session) =>
+    mode === "COACH"
+      ? !selectedCoach || session.coachSlug === selectedCoach
+      : selectedDiscipline === "ALL" || session.disciplineSlug === selectedDiscipline,
+  ), [sessions, mode, selectedCoach, selectedDiscipline]);
+
   const availableDays = useMemo(() => {
     const map = new Map<string, Date>();
-    for (const s of sessions) {
+    for (const s of matchingSessions) {
       const arDate = toArgentinaTime(s.startsAtIso);
       const key = format(arDate, "yyyy-MM-dd");
       if (!map.has(key)) map.set(key, arDate);
@@ -141,11 +147,13 @@ export function BookingExplorerClient({
       dayNum: format(arDate, "d"),
       monthLabel: format(arDate, "MMM", { locale: es }),
     }));
-  }, [sessions]);
+  }, [matchingSessions]);
 
-  const [selectedDateKey, setSelectedDateKey] = useState<string>(
+  const [preferredDateKey, setSelectedDateKey] = useState<string>(
     availableDays[0]?.key ?? ""
   );
+  const selectedDateKey = availableDays.some((day) => day.key === preferredDateKey)
+    ? preferredDateKey : availableDays[0]?.key ?? "";
   const [detailSession, setDetailSession] = useState<ExplorerClassCard | null>(
     null
   );
@@ -240,23 +248,9 @@ export function BookingExplorerClient({
     }
   }, [chosenPackObj, paymentMethod, cartItems.length]);
 
-  const filteredSessions = useMemo(() => {
-    return sessions.filter((s) => {
-      const dateKey = format(toArgentinaTime(s.startsAtIso), "yyyy-MM-dd");
-      if (mode === "COACH") {
-        if (selectedCoach && s.coachSlug !== selectedCoach) return false;
-        return selectedDateKey ? dateKey === selectedDateKey : true;
-      } else {
-        if (
-          selectedDiscipline !== "ALL" &&
-          s.disciplineSlug !== selectedDiscipline
-        ) {
-          return false;
-        }
-        return selectedDateKey ? dateKey === selectedDateKey : true;
-      }
-    });
-  }, [sessions, mode, selectedCoach, selectedDiscipline, selectedDateKey]);
+  const filteredSessions = matchingSessions.filter(
+    (session) => format(toArgentinaTime(session.startsAtIso), "yyyy-MM-dd") === selectedDateKey,
+  );
 
   const cartIds = useMemo(
     () => new Set(hydrated ? cartItems.map((c) => c.classSessionId) : []),
@@ -650,9 +644,14 @@ export function BookingExplorerClient({
             {sessions.length ? "No hay turnos con este filtro" : "Todavía no hay clases publicadas"}
           </p>
           <p className="text-xs text-ink-muted">
-            {sessions.length ? "Probá con otro día, disciplina o Coach." :
-              allowDemo && <Link className="btn-secondary" href="/reservar?demo=1">Ver agenda de ejemplo</Link>}
+            {sessions.length
+              ? "Elegí otra disciplina o Coach para ver fechas disponibles."
+              : "Consultá al estudio cuándo se publica la próxima grilla."}
           </p>
+          {!sessions.length && <div className="flex flex-wrap justify-center gap-2">
+            <Link className="btn-secondary" href="/#contacto">Contactar al estudio</Link>
+            {allowDemo && <Link className="btn-secondary" href="/reservar?demo=1">Ver agenda de ejemplo</Link>}
+          </div>}
         </div>
       ) : (
         <div className="grid gap-3.5 md:grid-cols-2">

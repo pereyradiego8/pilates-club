@@ -10,7 +10,7 @@ export function Footer({
   termsVersionNumber: number;
 }) {
   return (
-    <footer className="bg-ink text-[#F5F4F0] border-t border-border pb-24 sm:pb-12">
+    <footer id="contacto" className="bg-ink text-[#F5F4F0] border-t border-border pb-24 sm:pb-12">
       <div className="max-w-6xl mx-auto px-5 sm:px-8 py-14 sm:py-16 grid gap-10 md:grid-cols-12">
         <div className="md:col-span-5 space-y-4">
           <span className="font-serif text-3xl tracking-tight block">

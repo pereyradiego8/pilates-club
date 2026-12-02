@@ -72,6 +72,9 @@ export default async function ReservarPage({
       </header>
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-8 py-8">
+        {isStaging() && allowDemo && !preview && (
+          <p className="mb-4 text-sm text-ink-muted">Agenda de prueba · horarios ficticios</p>
+        )}
         {explorerData ? (
           <BookingExplorerClient
             initialMode={params.modo === "coach" ? "COACH" : "DISCIPLINE"}

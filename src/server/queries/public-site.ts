@@ -1,9 +1,11 @@
+import { AR_TIMEZONE, formatDateAR } from "@/lib/timezone";
 import { canShowCatalogFixtures, databaseUrl } from "@/lib/integration-env";
 import { approvedCouponUses } from "@/server/services/coupon-usage";
-import { and, asc, desc, eq, getTableColumns, gt, gte } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   checkoutAddons,
+  classSessions,
   cmsSections,
   coaches,
   disciplines,
@@ -215,7 +217,7 @@ export async function getAdminWorkspaceData() {
     };
   }
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = formatDateAR(new Date(), "yyyy-MM-dd");
   const [
     allDisciplines,
     allCoaches,
@@ -225,6 +227,7 @@ export async function getAdminWorkspaceData() {
     allCoupons,
     schedules,
     exceptions,
+    occupiedHolidays,
     termsHistory,
   ] = await Promise.all([
     db.select().from(disciplines).orderBy(asc(disciplines.sortOrder)),
@@ -248,6 +251,12 @@ export async function getAdminWorkspaceData() {
       .from(scheduleExceptions)
       .where(gte(scheduleExceptions.exceptionDate, todayStr))
       .orderBy(asc(scheduleExceptions.exceptionDate)),
+    db.execute<{ day: string; count: number }>(sql`
+      SELECT (starts_at AT TIME ZONE ${AR_TIMEZONE})::date::text AS day, count(*)::int AS count
+      FROM class_sessions WHERE status = 'HOLIDAY_CLOSED' AND seats_occupied > 0
+        AND (starts_at AT TIME ZONE ${AR_TIMEZONE})::date >= ${todayStr}::date
+      GROUP BY day
+    `),
     db
       .select()
       .from(termsVersions)
@@ -270,7 +279,9 @@ export async function getAdminWorkspaceData() {
     allAddons,
     allCoupons,
     weeklySchedules: schedules,
-    scheduleExceptions: exceptions,
+    scheduleExceptions: exceptions.map((exception) => ({
+      ...exception, occupiedSessions: occupiedHolidays.find((row) => row.day === exception.exceptionDate)?.count ?? 0,
+    })),
     termsHistory,
   };
 }

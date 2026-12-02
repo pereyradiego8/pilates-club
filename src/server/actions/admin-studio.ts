@@ -234,10 +234,11 @@ export async function createHolidayBlockAction(rawInput: unknown) {
     await requireAdminOrStaff();
     const data = exceptionSchema.parse(rawInput);
 
-    await closeStudioDay(data.exceptionDate, data.reason);
+    const { occupiedSessions } = await closeStudioDay(data.exceptionDate, data.reason);
     revalidatePath("/reservar");
     revalidatePath("/admin/estudio");
-    return { ok: true as const };
+    revalidatePath("/admin/operacion");
+    return { ok: true as const, occupiedSessions };
   } catch (err) {
     return {
       ok: false as const,
