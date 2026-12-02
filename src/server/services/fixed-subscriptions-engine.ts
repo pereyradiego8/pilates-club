@@ -12,6 +12,7 @@ import {
   userPacks,
   users,
   waitlistEntries,
+  webhookEvents,
   weeklySchedules,
 } from "@/db/schema";
 import { cancelMpPreapprovalMandate, canSimulateFixedEnrollment, getMpMandate } from "@/lib/mercadopago";
@@ -459,7 +460,15 @@ export async function runFixedSubscriptionsCutoffSweep() {
       if (!current?.currentServiceEnd || current.currentServiceEnd > now ||
           !["ACTIVE", "PAST_DUE_GRACE", "CANCEL_SCHEDULED"].includes(current.status)) return null;
       if (current.mpPreapprovalId && current.status !== "CANCEL_SCHEDULED") {
-        await cancelMpPreapprovalMandate(current.mpPreapprovalId);
+        await tx.insert(webhookEvents).values({
+          provider: "INTERNAL",
+          externalEventId: `fixed-cutoff-cancel:${current.mpPreapprovalId}`,
+          eventTopic: "fixed_cutoff_cancel_mandate",
+          resourceId: current.mpPreapprovalId,
+          signatureValid: false,
+          payload: { subscriptionId: current.id },
+          status: "PENDING",
+        }).onConflictDoNothing({ target: webhookEvents.externalEventId });
       }
       const nextStatus = current.status === "CANCEL_SCHEDULED" ? "CANCELLED" : "EXPIRED_UNPAID";
       await tx
@@ -519,5 +528,36 @@ export async function runFixedSubscriptionsCutoffSweep() {
     processedCount++;
   }
 
-  return { processedCount };
+  const pending = and(
+    eq(webhookEvents.provider, "INTERNAL"),
+    eq(webhookEvents.eventTopic, "fixed_cutoff_cancel_mandate"),
+    inArray(webhookEvents.status, ["PENDING", "FAILED"]),
+  );
+  const candidates = await db.select({ id: webhookEvents.id }).from(webhookEvents)
+    .where(pending)
+    .orderBy(asc(webhookEvents.processedAt))
+    .limit(10);
+
+  for (const candidate of candidates) {
+    await db.transaction(async (tx) => {
+      const [task] = await tx.select({ mandateId: webhookEvents.resourceId }).from(webhookEvents)
+        .where(and(eq(webhookEvents.id, candidate.id), pending))
+        .for("update", { skipLocked: true });
+      if (!task) return;
+      let errorMessage: string | null = null;
+      try {
+        await cancelMpPreapprovalMandate(task.mandateId);
+      } catch (error) {
+        errorMessage = error instanceof Error ? error.message.slice(0, 500) : "No se pudo cancelar el mandato.";
+      }
+      await tx.update(webhookEvents).set({
+        status: errorMessage === null ? "PROCESSED" : "FAILED",
+        errorMessage,
+        processedAt: new Date(),
+      }).where(eq(webhookEvents.id, candidate.id));
+    });
+  }
+  const [remaining] = await db.select({ count: sql<number>`count(*)::int` })
+    .from(webhookEvents).where(pending);
+  return { processedCount, pendingCancellations: remaining.count };
 }
