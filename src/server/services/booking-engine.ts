@@ -514,6 +514,7 @@ export async function fulfillApprovedOrderTransaction(params: {
   orderId: string;
   mpPaymentId: string;
   providerApprovedAt?: Date;
+  bankTransferApproval?: true;
 }) {
   const outcome = await db.transaction(async (tx) => {
     const [order] = await tx
@@ -524,6 +525,17 @@ export async function fulfillApprovedOrderTransaction(params: {
 
     if (!order) {
       throw new Error(`Orden ${params.orderId} no encontrada.`);
+    }
+
+    if (params.bankTransferApproval && (
+      order.paymentMethod !== "BANK_TRANSFER" ||
+      !["UNDER_REVIEW", "APPROVED"].includes(order.paymentStatus)
+    )) {
+      throw new Error("Solo podés aprobar una transferencia informada y en revisión.");
+    }
+
+    if (order.paymentStatus === "TRANSFER_REJECTED") {
+      throw new Error("La transferencia ya fue rechazada.");
     }
 
     if (["APPROVED", "COUPON_PAYMENT_REVIEW", "REFUNDED"].includes(order.paymentStatus)) {

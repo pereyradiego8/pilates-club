@@ -257,7 +257,11 @@ export async function approveBankTransferOrderAction(orderId: string) {
     if (!isDatabaseConfigured()) {
       const demo = getDemoState();
       const ord = demo.orders.find((o) => o.id === orderId);
-      if (ord) {
+      if (!ord || ord.paymentMethod !== "BANK_TRANSFER" ||
+          !["UNDER_REVIEW", "APPROVED"].includes(ord.paymentStatus)) {
+        return { ok: false as const, error: "Solo podés aprobar una transferencia informada y en revisión." };
+      }
+      if (ord.paymentStatus === "UNDER_REVIEW") {
         ord.paymentStatus = "APPROVED";
         ord.paidAt = new Date();
       }
@@ -269,7 +273,8 @@ export async function approveBankTransferOrderAction(orderId: string) {
     await requireAdminOrStaff();
     await fulfillApprovedOrderTransaction({
       orderId,
-      mpPaymentId: `TRANSFER-APPROVED-${Date.now()}`,
+      mpPaymentId: `TRANSFER-APPROVED-${orderId}`,
+      bankTransferApproval: true,
     });
 
     revalidatePath("/admin/operacion");
@@ -280,6 +285,37 @@ export async function approveBankTransferOrderAction(orderId: string) {
       ok: false as const,
       error: err instanceof Error ? err.message : "Error al aprobar transferencia.",
     };
+  }
+}
+
+export async function rejectBankTransferOrderAction(orderId: string) {
+  try {
+    if (!isDatabaseConfigured()) {
+      const order = getDemoState().orders.find((item) => item.id === orderId);
+      if (order?.paymentMethod !== "BANK_TRANSFER" ||
+          !["UNDER_REVIEW", "TRANSFER_REJECTED"].includes(order.paymentStatus)) {
+        return { ok: false as const, error: "Solo podés rechazar una transferencia en revisión." };
+      }
+      order.paymentStatus = "TRANSFER_REJECTED";
+    } else {
+      await requireAdminOrStaff();
+      const id = z.string().uuid().parse(orderId);
+      const transfer = and(eq(orders.id, id), eq(orders.paymentMethod, "BANK_TRANSFER"));
+      const [rejected] = await db.update(orders).set({ paymentStatus: "TRANSFER_REJECTED" })
+        .where(and(transfer, eq(orders.paymentStatus, "UNDER_REVIEW"))).returning({ id: orders.id });
+      if (!rejected) {
+        const [existing] = await db.select({ status: orders.paymentStatus }).from(orders).where(transfer);
+        if (existing?.status !== "TRANSFER_REJECTED") {
+          return { ok: false as const, error: "Solo podés rechazar una transferencia en revisión." };
+        }
+      }
+    }
+
+    revalidatePath("/admin/operacion");
+    revalidatePath("/mi-cuenta");
+    return { ok: true as const };
+  } catch {
+    return { ok: false as const, error: "No se pudo rechazar la transferencia." };
   }
 }
 

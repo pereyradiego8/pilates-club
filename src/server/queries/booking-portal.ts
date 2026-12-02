@@ -751,7 +751,7 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
       })
       .from(orders)
       .innerJoin(users, eq(orders.userId, users.id))
-      .where(eq(orders.paymentStatus, "UNDER_REVIEW"))
+      .where(and(eq(orders.paymentMethod, "BANK_TRANSFER"), eq(orders.paymentStatus, "UNDER_REVIEW")))
       .orderBy(desc(orders.createdAt)),
     db.select({
       id: orders.id,

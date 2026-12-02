@@ -59,6 +59,9 @@ const createCheckoutSchema = z.object({
   input.acceptedBookingTermsVersion === input.acceptedTermsVersion, {
   message: "Aceptá también los términos de la reserva antes de continuar.",
   path: ["acceptedBookingTermsVersion"],
+}).refine((input) => input.paymentMethod !== "BANK_TRANSFER" || Boolean(input.transferReference), {
+  message: "Ingresá el número de comprobante o el enlace al recibo.",
+  path: ["transferReference"],
 });
 
 class QuoteChangedError extends Error {

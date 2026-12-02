@@ -13,6 +13,7 @@ import {
 } from "@/server/actions/bookings";
 import {
   approveBankTransferOrderAction,
+  rejectBankTransferOrderAction,
   markVoucherRedeemedAction,
   reconcileCouponPaymentRefundAction,
 } from "@/server/actions/module4";
@@ -155,23 +156,38 @@ export function AdminOperationsClient({
                   {formatCurrencyARS(ord.totalArs)} · Ref:{" "}
                   <code>{ord.transferReference}</code>
                 </div>
-                <button
-                  type="button"
-                  disabled={isPending}
-                  onClick={() =>
-                    startTransition(async () => {
-                      const res = await approveBankTransferOrderAction(ord.id);
-                      setFeedback(
-                        res.ok
-                          ? `Orden #${ord.orderNumber} aprobada y sesiones acreditadas.`
-                          : res.error
-                      );
-                    })
-                  }
-                  className="btn-primary !min-h-[34px] !px-4 text-xs"
-                >
-                  Aprobar y acreditar pack
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={isPending}
+                    onClick={() => startTransition(async () => {
+                      const result = await rejectBankTransferOrderAction(ord.id);
+                      setFeedback(result.ok ? `Transferencia #${ord.orderNumber} rechazada.` : result.error);
+                      if (result.ok) router.refresh();
+                    })}
+                    className="btn-secondary !min-h-[34px] !px-4 text-xs"
+                  >
+                    Rechazar transferencia
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isPending}
+                    onClick={() =>
+                      startTransition(async () => {
+                        const res = await approveBankTransferOrderAction(ord.id);
+                        setFeedback(
+                          res.ok
+                            ? `Orden #${ord.orderNumber} aprobada y sesiones acreditadas.`
+                            : res.error
+                        );
+                        if (res.ok) router.refresh();
+                      })
+                    }
+                    className="btn-primary !min-h-[34px] !px-4 text-xs"
+                  >
+                    Aprobar y acreditar pack
+                  </button>
+                </div>
               </div>
             ))}
           </div>

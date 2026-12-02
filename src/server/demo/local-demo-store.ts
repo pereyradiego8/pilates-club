@@ -100,7 +100,7 @@ export interface DemoOrderRecord {
   title: string;
   totalArs: number;
   paymentMethod: "MERCADOPAGO" | "BANK_TRANSFER";
-  paymentStatus: "PENDING" | "UNDER_REVIEW" | "APPROVED";
+  paymentStatus: "PENDING" | "UNDER_REVIEW" | "APPROVED" | "TRANSFER_REJECTED";
   transferReference?: string | null;
   termsVersion: number;
 }
