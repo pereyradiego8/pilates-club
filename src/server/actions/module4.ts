@@ -3,7 +3,7 @@
 import { integrationMode, schedulerMode } from "@/lib/integration-env";
 
 import { TZDate } from "@date-fns/tz";
-import { and, eq, gt } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { db } from "@/db";
@@ -13,6 +13,7 @@ import {
   discountCoupons,
   fixedSubscriptions,
   orders,
+  orderItems,
 } from "@/db/schema";
 import { fetchMpPaymentById, updateMpPreapprovalCardToken } from "@/lib/mercadopago";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
@@ -45,8 +46,10 @@ export async function saveCheckoutAddonAction(rawInput: unknown) {
 
     if (!isDatabaseConfigured()) {
       const demo = getDemoState();
-      demo.addons.unshift({
-        id: `addon-${Date.now()}`,
+      const previous = data.id ? demo.addons.find((addon) => addon.id === data.id) : undefined;
+      if (data.id && !previous) throw new Error("El extra ya no existe.");
+      const addon = {
+        id: previous?.id ?? `addon-${Date.now()}`,
         title: data.title,
         subtitle: data.subtitle ?? "Alianza Bienestar",
         description: data.description,
@@ -59,17 +62,19 @@ export async function saveCheckoutAddonAction(rawInput: unknown) {
         partnerNotifyEmail: data.partnerNotifyEmail || "pilatesclubb@gmail.com",
         partnerNotifyWhatsapp: data.partnerNotifyWhatsapp || "+5491141811763",
         voucherValidityDays: data.voucherValidityDays,
-        maxQtyPerOrder: 2,
-        isActive: true,
-        sortOrder: demo.addons.length + 1,
-      });
+        maxQtyPerOrder: previous?.maxQtyPerOrder ?? 2,
+        isActive: previous?.isActive ?? true,
+        sortOrder: previous?.sortOrder ?? demo.addons.length + 1,
+      };
+      if (previous) Object.assign(previous, addon);
+      else demo.addons.unshift(addon);
       revalidatePath("/reservar");
       revalidatePath("/admin/comercial");
       return { ok: true as const };
     }
 
     await requireAdminOrStaff();
-    await db.insert(checkoutAddons).values({
+    const values = {
       title: data.title,
       subtitle: data.subtitle || null,
       description: data.description,
@@ -80,9 +85,28 @@ export async function saveCheckoutAddonAction(rawInput: unknown) {
       partnerNotifyEmail: data.partnerNotifyEmail || null,
       partnerNotifyWhatsapp: data.partnerNotifyWhatsapp || null,
       voucherValidityDays: data.voucherValidityDays,
-      maxQtyPerOrder: 2,
-      isActive: true,
-    });
+    };
+    if (data.id) {
+      await db.transaction(async (tx) => {
+        const [previous] = await tx.select().from(checkoutAddons).where(eq(checkoutAddons.id, data.id!)).for("update");
+        if (!previous) throw new Error("El extra ya no existe.");
+        const snapshot = {
+          conditionsText: previous.conditionsText, partnerName: previous.partnerName,
+          voucherValidityDays: previous.voucherValidityDays,
+        };
+        await tx.update(orderItems)
+          .set({ metadata: sql`${orderItems.metadata} || ${JSON.stringify(snapshot)}::jsonb` })
+          .where(and(eq(orderItems.referenceId, previous.id), eq(orderItems.itemType, "CHECKOUT_ADDON"),
+            sql`NOT (${orderItems.metadata} ? 'conditionsText')`));
+        await tx.update(checkoutAddons).set({
+          ...values,
+          subtitle: data.subtitle === undefined ? previous.subtitle : values.subtitle,
+          partnerNotifyWhatsapp: data.partnerNotifyWhatsapp === undefined ? previous.partnerNotifyWhatsapp : values.partnerNotifyWhatsapp,
+        }).where(eq(checkoutAddons.id, previous.id));
+      });
+    } else {
+      await db.insert(checkoutAddons).values({ ...values, maxQtyPerOrder: 2, isActive: true });
+    }
 
     revalidatePath("/reservar");
     revalidatePath("/admin/comercial");

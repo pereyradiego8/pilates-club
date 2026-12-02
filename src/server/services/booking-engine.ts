@@ -608,21 +608,26 @@ export async function fulfillApprovedOrderTransaction(params: {
           .where(eq(packPlans.id, item.referenceId));
 
         if (plan) {
-          const immediate = plan.activationTrigger === "ON_PURCHASE";
+          const snapshot = item.metadata as Partial<Pick<typeof plan,
+            "sessionsCount" | "validityDays" | "activationTrigger">>;
+          const sessionsCount = snapshot.sessionsCount ?? plan.sessionsCount;
+          const validityDays = snapshot.validityDays ?? plan.validityDays;
+          const activationTrigger = snapshot.activationTrigger ?? plan.activationTrigger;
+          const immediate = activationTrigger === "ON_PURCHASE";
           const [createdPack] = await tx
             .insert(userPacks)
             .values({
               userId: order.userId,
               packPlanId: plan.id,
               orderId: order.id,
-              sessionsInitial: plan.sessionsCount,
-              sessionsRemaining: plan.sessionsCount,
-              activationTrigger: plan.activationTrigger,
-              validityDays: plan.validityDays,
+              sessionsInitial: sessionsCount,
+              sessionsRemaining: sessionsCount,
+              activationTrigger: activationTrigger,
+              validityDays: validityDays,
               purchasedAt: now,
               activatedAt: immediate ? now : null,
               expiresAt: immediate
-                ? computePackExpirationUtc(now, plan.validityDays)
+                ? computePackExpirationUtc(now, validityDays)
                 : null,
               status: immediate ? "ACTIVE" : "PENDING_FIRST_USE",
             })
@@ -633,14 +638,14 @@ export async function fulfillApprovedOrderTransaction(params: {
             userPackId: createdPack.id,
             orderId: order.id,
             movementType: "PURCHASE_CREDIT",
-            delta: plan.sessionsCount,
-            balanceAfter: plan.sessionsCount,
-            notes: `Compra aprobada (${plan.name}) · MP #${params.mpPaymentId}`,
+            delta: sessionsCount,
+            balanceAfter: sessionsCount,
+            notes: `Compra aprobada (${item.titleSnapshot}) · MP #${params.mpPaymentId}`,
           });
 
           creditedPackMeta = {
-            name: plan.name,
-            sessionsCount: plan.sessionsCount,
+            name: item.titleSnapshot,
+            sessionsCount: sessionsCount,
           };
         }
       }
@@ -665,11 +670,12 @@ export async function fulfillApprovedOrderTransaction(params: {
           .where(eq(checkoutAddons.id, item.referenceId));
 
         if (addon) {
+          const snapshot = item.metadata as Partial<Pick<typeof addon, "voucherValidityDays" | "partnerName">>;
           for (let q = 0; q < item.quantity; q++) {
             const voucherCode = generateUniqueVoucherCode();
             const expiresAt = computePackExpirationUtc(
               now,
-              addon.voucherValidityDays
+              snapshot.voucherValidityDays ?? addon.voucherValidityDays
             );
 
             await tx.insert(addonVouchers).values({
@@ -685,9 +691,9 @@ export async function fulfillApprovedOrderTransaction(params: {
 
             issuedVouchers.push({
               code: voucherCode,
-              title: addon.title,
-              priceArs: addon.priceArs,
-              partnerName: addon.partnerName,
+              title: item.titleSnapshot,
+              priceArs: item.unitPriceArs,
+              partnerName: snapshot.partnerName ?? addon.partnerName,
               partnerEmail: addon.partnerNotifyEmail ?? "pilatesclubb@gmail.com",
               partnerWhatsapp: addon.partnerNotifyWhatsapp,
             });

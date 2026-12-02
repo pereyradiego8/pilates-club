@@ -1,7 +1,7 @@
 "use server";
 
 import { TZDate } from "@date-fns/tz";
-import { eq } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { db } from "@/db";
@@ -10,6 +10,7 @@ import {
   disciplines,
   events,
   packPlans,
+  orderItems,
   weeklySchedules,
 } from "@/db/schema";
 import { AR_TIMEZONE } from "@/lib/timezone";
@@ -45,7 +46,7 @@ export async function saveDisciplineAction(rawInput: unknown) {
     const slug = slugify(data.name);
 
     if (data.id) {
-      await db
+      const [updated] = await db
         .update(disciplines)
         .set({
           name: data.name,
@@ -57,7 +58,9 @@ export async function saveDisciplineAction(rawInput: unknown) {
           coverImageUrl: data.coverImageUrl || null,
           sortOrder: data.sortOrder,
         })
-        .where(eq(disciplines.id, data.id));
+        .where(eq(disciplines.id, data.id))
+        .returning({ id: disciplines.id });
+      if (!updated) throw new Error("La disciplina ya no existe.");
     } else {
       await db.insert(disciplines).values({
         slug: `${slug}-${Date.now().toString(36).slice(-4)}`,
@@ -100,8 +103,12 @@ export async function toggleDisciplineActiveAction(id: string, isActive: boolean
 const coachSchema = z.object({
   id: z.string().uuid().optional(),
   name: z.string().trim().min(2, "Ingresá el nombre de la Coach."),
-  bio: z.string().trim().min(15, "Ingresá la bio de la Coach."),
-  photoUrl: z.string().url("Ingresá una URL de foto válida."),
+  bio: z.string().trim().default(""),
+  photoUrl: z.string().trim().refine(
+    (value) => /^\/(?![\/\\])[^\\]*$/.test(value) ||
+      (/^https?:\/\//.test(value) && z.string().url().safeParse(value).success),
+    "Ingresá una URL de foto válida.",
+  ),
   specialtiesCsv: z.string().trim().default(""),
   instagramHandle: z.string().trim().optional(),
   sortOrder: z.coerce.number().int().default(0),
@@ -117,7 +124,7 @@ export async function saveCoachAction(rawInput: unknown) {
       .filter(Boolean);
 
     if (data.id) {
-      await db
+      const [updated] = await db
         .update(coaches)
         .set({
           name: data.name,
@@ -127,7 +134,9 @@ export async function saveCoachAction(rawInput: unknown) {
           instagramHandle: data.instagramHandle || null,
           sortOrder: data.sortOrder,
         })
-        .where(eq(coaches.id, data.id));
+        .where(eq(coaches.id, data.id))
+        .returning({ id: coaches.id });
+      if (!updated) throw new Error("La Coach ya no existe.");
     } else {
       await db.insert(coaches).values({
         slug: `${slugify(data.name)}-${Date.now().toString(36).slice(-4)}`,
@@ -305,7 +314,16 @@ export async function savePackPlanAction(rawInput: unknown) {
     };
 
     if (data.id) {
-      await db.update(packPlans).set(payload).where(eq(packPlans.id, data.id));
+      await db.transaction(async (tx) => {
+        const [previous] = await tx.select().from(packPlans).where(eq(packPlans.id, data.id!)).for("update");
+        if (!previous) throw new Error("El pack ya no existe.");
+        const snapshot = { sessionsCount: previous.sessionsCount, validityDays: previous.validityDays, activationTrigger: previous.activationTrigger };
+        await tx.update(orderItems).set({ metadata: sql`${orderItems.metadata} || ${JSON.stringify(snapshot)}::jsonb` })
+          .where(and(eq(orderItems.referenceId, previous.id), sql`${orderItems.itemType} IN ('PACK_PLAN', 'SINGLE_CLASS')`,
+            sql`NOT (${orderItems.metadata} ? 'sessionsCount')`));
+        await tx.update(packPlans).set({ ...payload, badgeText: data.badgeText === undefined ? previous.badgeText : payload.badgeText })
+          .where(eq(packPlans.id, previous.id));
+      });
     } else {
       await db.insert(packPlans).values({ ...payload, isActive: true });
     }
@@ -340,8 +358,8 @@ const eventSchema = z.object({
   eventType: z.enum(["WORKSHOP", "OPEN_CLASS", "INSTRUCTOR_COURSE", "SPECIAL"]),
   description: z.string().trim().min(10),
   coachId: z.string().uuid().optional().or(z.literal("")),
-  dateAR: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  startTimeAR: z.string().regex(/^\d{2}:\d{2}$/),
+  dateAR: z.string().date(),
+  startTimeAR: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
   durationMinutes: z.coerce.number().int().min(30).max(600).default(90),
   priceArs: z.coerce.number().int().min(0),
   capacityTotal: z.coerce.number().int().min(1).max(100),
@@ -366,7 +384,7 @@ export async function saveEventAction(rawInput: unknown) {
     }
 
     if (data.id) {
-      await db
+      const [updated] = await db
         .update(events)
         .set({
           title: data.title,
@@ -377,10 +395,11 @@ export async function saveEventAction(rawInput: unknown) {
           endsAt: endsAtUtc,
           priceArs: data.priceArs,
           capacityTotal: data.capacityTotal,
-          seatsSold: data.seatsSold,
           coverImageUrl: data.coverImageUrl || null,
         })
-        .where(eq(events.id, data.id));
+        .where(and(eq(events.id, data.id), lte(events.seatsSold, data.capacityTotal)))
+        .returning({ id: events.id });
+      if (!updated) throw new Error("El evento no existe o el cupo es menor a las plazas ya vendidas.");
     } else {
       await db.insert(events).values({
         slug: `${slugify(data.title)}-${Date.now().toString(36).slice(-4)}`,

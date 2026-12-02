@@ -460,6 +460,9 @@ export async function POST(request: Request) {
         await tx.insert(orderItems).values({
           orderId: createdOrder.id,
           itemType: plan.isSingleClass ? "SINGLE_CLASS" : "PACK_PLAN",
+          metadata: {
+            sessionsCount: plan.sessionsCount, validityDays: plan.validityDays, activationTrigger: plan.activationTrigger,
+          },
           referenceId: plan.id,
           titleSnapshot: plan.name,
           unitPriceArs: netPackArs,
@@ -472,6 +475,10 @@ export async function POST(request: Request) {
         await tx.insert(orderItems).values({
           orderId: createdOrder.id,
           itemType: "CHECKOUT_ADDON",
+          metadata: {
+            conditionsText: va.addon.conditionsText, partnerName: va.addon.partnerName,
+            voucherValidityDays: va.addon.voucherValidityDays,
+          },
           referenceId: va.addon.id,
           titleSnapshot: va.addon.title,
           unitPriceArs: va.addon.priceArs,

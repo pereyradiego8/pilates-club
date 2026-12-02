@@ -13,6 +13,7 @@ import {
   fixedSubscriptions,
   notificationLogs,
   orders,
+  orderItems,
   packPlans,
   sessionLedger,
   userPacks,
@@ -362,7 +363,11 @@ export async function getAlumnaPortalData() {
       .select({
         id: userPacks.id,
         packPlanId: userPacks.packPlanId,
-        packName: packPlans.name,
+        packName: sql<string>`coalesce(
+          (select oi.title_snapshot from order_items oi where oi.order_id = ${userPacks.orderId}
+            and oi.reference_id = ${userPacks.packPlanId} and oi.item_type in ('PACK_PLAN', 'SINGLE_CLASS')
+            order by oi.id limit 1), ${packPlans.name}
+        )`,
         sessionsInitial: userPacks.sessionsInitial,
         sessionsRemaining: userPacks.sessionsRemaining,
         activationTrigger: userPacks.activationTrigger,
@@ -381,7 +386,11 @@ export async function getAlumnaPortalData() {
         id: sessionLedger.id,
         createdAt: sessionLedger.createdAt,
         movementType: sessionLedger.movementType,
-        packName: packPlans.name,
+        packName: sql<string>`coalesce(
+          (select oi.title_snapshot from order_items oi where oi.order_id = ${userPacks.orderId}
+            and oi.reference_id = ${userPacks.packPlanId} and oi.item_type in ('PACK_PLAN', 'SINGLE_CLASS')
+            order by oi.id limit 1), ${packPlans.name}
+        )`,
         delta: sessionLedger.delta,
         balanceAfter: sessionLedger.balanceAfter,
         notes: sessionLedger.notes,
@@ -403,11 +412,12 @@ export async function getAlumnaPortalData() {
         voucherCode: addonVouchers.voucherCode,
         status: addonVouchers.status,
         expiresAt: addonVouchers.expiresAt,
-        addonTitle: checkoutAddons.title,
-        partnerName: checkoutAddons.partnerName,
+        addonTitle: orderItems.titleSnapshot,
+        partnerName: sql<string>`coalesce(${orderItems.metadata}->>'partnerName', ${checkoutAddons.partnerName})`,
       })
       .from(addonVouchers)
       .innerJoin(checkoutAddons, eq(addonVouchers.addonId, checkoutAddons.id))
+      .innerJoin(orderItems, eq(addonVouchers.orderItemId, orderItems.id))
       .where(eq(addonVouchers.userId, user.id))
       .orderBy(desc(addonVouchers.createdAt)),
     db
@@ -586,12 +596,13 @@ export async function getVoucherByCode(code: string) {
       status: addonVouchers.status,
       expiresAt: addonVouchers.expiresAt,
       createdAt: addonVouchers.createdAt,
-      addonTitle: checkoutAddons.title,
-      partnerName: checkoutAddons.partnerName,
-      conditionsText: checkoutAddons.conditionsText,
+      addonTitle: orderItems.titleSnapshot,
+      partnerName: sql<string>`coalesce(${orderItems.metadata}->>'partnerName', ${checkoutAddons.partnerName})`,
+      conditionsText: sql<string>`coalesce(${orderItems.metadata}->>'conditionsText', ${checkoutAddons.conditionsText})`,
     })
     .from(addonVouchers)
     .innerJoin(checkoutAddons, eq(addonVouchers.addonId, checkoutAddons.id))
+      .innerJoin(orderItems, eq(addonVouchers.orderItemId, orderItems.id))
     .where(eq(addonVouchers.voucherCode, cleanCode))
     .limit(1);
 
@@ -732,12 +743,13 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
         voucherCode: addonVouchers.voucherCode,
         status: addonVouchers.status,
         expiresAt: addonVouchers.expiresAt,
-        addonTitle: checkoutAddons.title,
-        partnerName: checkoutAddons.partnerName,
+        addonTitle: orderItems.titleSnapshot,
+        partnerName: sql<string>`coalesce(${orderItems.metadata}->>'partnerName', ${checkoutAddons.partnerName})`,
         studentName: users.fullName,
       })
       .from(addonVouchers)
       .innerJoin(checkoutAddons, eq(addonVouchers.addonId, checkoutAddons.id))
+      .innerJoin(orderItems, eq(addonVouchers.orderItemId, orderItems.id))
       .innerJoin(users, eq(addonVouchers.userId, users.id))
       .orderBy(desc(addonVouchers.createdAt))
       .limit(40),

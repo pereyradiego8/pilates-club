@@ -26,6 +26,9 @@ export function AdminStudioManager({
     id: string;
     name: string;
     shortDescription: string;
+    fullDescription: string;
+    coverImageUrl: string | null;
+    sortOrder: number;
     intensityLevel: string | null;
     durationMinutes: number;
     defaultCapacity: number;
@@ -37,6 +40,8 @@ export function AdminStudioManager({
     bio: string;
     photoUrl: string;
     specialties: string[];
+    sortOrder: number;
+    instagramHandle?: string | null;
     isActive: boolean;
   }>;
   weeklySchedules: Array<{
@@ -54,6 +59,9 @@ export function AdminStudioManager({
   }>;
 }) {
   const [isPending, startTransition] = useTransition();
+  const [disciplineEditing, setDisciplineEditing] = useState<{ id: string; sortOrder: number }>();
+  const [coachEditing, setCoachEditing] = useState<{ id: string; sortOrder: number; instagramHandle?: string | null }>();
+  const [discDuration, setDiscDuration] = useState(60);
   const [message, setMessage] = useState<string | null>(null);
 
   // Nueva disciplina
@@ -128,6 +136,13 @@ export function AdminStudioManager({
             <div key={d.id} className="rounded-xl border border-border p-4 space-y-2 bg-canvas/30">
               <div className="flex items-center justify-between">
                 <h3 className="font-serif text-xl">{d.name}</h3>
+                <button type="button" className="btn-secondary text-xs" aria-label={`Editar ${d.name}`} onClick={() => {
+                    setDisciplineEditing(d);
+                    setDiscName(d.name); setDiscShort(d.shortDescription); setDiscFull(d.fullDescription);
+                    setDiscLevel(d.intensityLevel ?? ""); setDiscCap(d.defaultCapacity); setDiscImg(d.coverImageUrl ?? "");
+                    setDiscDuration(d.durationMinutes);
+                    document.getElementById("discipline-editor")?.scrollIntoView({ block: "center" });
+                }}>Editar</button>
                 <button
                   type="button"
                   onClick={() =>
@@ -153,27 +168,29 @@ export function AdminStudioManager({
           ))}
         </div>
 
-        <form
+        <form id="discipline-editor"
           onSubmit={(e) => {
             e.preventDefault();
             startTransition(async () => {
               const res = await saveDisciplineAction({
+                id: disciplineEditing?.id,
                 name: discName,
                 shortDescription: discShort,
                 fullDescription: discFull,
                 intensityLevel: discLevel,
-                durationMinutes: 60,
+                durationMinutes: discDuration,
                 defaultCapacity: discCap,
                 coverImageUrl: discImg,
-                sortOrder: disciplines.length + 1,
+                sortOrder: disciplineEditing?.sortOrder ?? disciplines.length + 1,
               });
               if (res.ok) {
+                setDisciplineEditing(undefined);
                 setDiscName("");
                 setDiscShort("");
                 setDiscFull("");
                 setDiscImg("");
               }
-              setMessage(res.ok ? "Disciplina creada con éxito." : res.error);
+              setMessage(res.ok ? "Disciplina guardada." : res.error);
             });
           }}
           className="grid gap-3 sm:grid-cols-3 pt-4 border-t border-border"
@@ -221,8 +238,18 @@ export function AdminStudioManager({
             placeholder="Descripción completa para el drawer 'Más info'"
             className="rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs sm:col-span-3"
           />
-          <button type="submit" disabled={isPending} className="btn-secondary !min-h-[40px] text-xs">
-            Agregar disciplina
+          <label className="text-xs">Duración (minutos)
+            <input type="number" min={30} value={discDuration} onChange={(e) => setDiscDuration(Number(e.target.value))}
+              className="block w-full rounded-xl border border-border px-3 py-2 text-xs" />
+          </label>
+          {disciplineEditing && <button type="button" className="btn-secondary text-xs" onClick={() => {
+            setDisciplineEditing(undefined); setDiscName(""); setDiscShort(""); setDiscFull(""); setDiscImg(""); setDiscDuration(60);
+          }}>Cancelar edición</button>}
+          <button
+            type="submit" disabled={isPending} className="btn-secondary !min-h-[40px] text-xs"
+          >
+
+            {disciplineEditing ? "Guardar cambios" : "Agregar disciplina"}
           </button>
         </form>
       </section>
@@ -235,6 +262,12 @@ export function AdminStudioManager({
             <div key={c.id} className="rounded-xl border border-border p-4 space-y-2 bg-canvas/30">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="font-serif text-xl">{c.name}</h3>
+                <button type="button" className="btn-secondary text-xs" aria-label={`Editar ${c.name}`} onClick={() => {
+                    setCoachEditing(c);
+                    setCoachName(c.name); setCoachBio(c.bio); setCoachPhoto(c.photoUrl);
+                    setCoachSpecs(c.specialties.join(", "));
+                    document.getElementById("coach-editor")?.scrollIntoView({ block: "center" });
+                }}>Editar</button>
                 <button
                   type="button"
                   onClick={() =>
@@ -257,23 +290,26 @@ export function AdminStudioManager({
           ))}
         </div>
 
-        <form
+        <form id="coach-editor"
           onSubmit={(e) => {
             e.preventDefault();
             startTransition(async () => {
               const res = await saveCoachAction({
+                id: coachEditing?.id,
                 name: coachName,
                 bio: coachBio,
                 photoUrl: coachPhoto,
                 specialtiesCsv: coachSpecs,
-                sortOrder: coaches.length + 1,
+                sortOrder: coachEditing?.sortOrder ?? coaches.length + 1,
+                instagramHandle: coachEditing?.instagramHandle ?? undefined,
               });
               if (res.ok) {
+                setCoachEditing(undefined);
                 setCoachName("");
                 setCoachBio("");
                 setCoachPhoto("");
               }
-              setMessage(res.ok ? "Coach agregada al equipo." : res.error);
+              setMessage(res.ok ? "Coach guardada." : res.error);
             });
           }}
           className="grid gap-3 sm:grid-cols-3 pt-4 border-t border-border"
@@ -299,15 +335,20 @@ export function AdminStudioManager({
             className="rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
           />
           <textarea
-            required
             rows={2}
             value={coachBio}
             onChange={(e) => setCoachBio(e.target.value)}
             placeholder="Bio cercana y enfoque de sus clases"
             className="rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs sm:col-span-3"
           />
-          <button type="submit" disabled={isPending} className="btn-secondary !min-h-[40px] text-xs">
-            Sumar Coach
+          {coachEditing && <button type="button" className="btn-secondary text-xs" onClick={() => {
+            setCoachEditing(undefined); setCoachName(""); setCoachBio(""); setCoachPhoto("");
+          }}>Cancelar edición</button>}
+          <button
+            type="submit" disabled={isPending} className="btn-secondary !min-h-[40px] text-xs"
+          >
+
+            {coachEditing ? "Guardar cambios" : "Sumar Coach"}
           </button>
         </form>
       </section>
