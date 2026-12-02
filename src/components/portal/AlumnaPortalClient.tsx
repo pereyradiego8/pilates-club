@@ -928,7 +928,7 @@ export function AlumnaPortalClient({
                       >
                         {o.paymentStatus === "UNDER_REVIEW"
                           ? "En revisión"
-                          : o.paymentStatus === "COUPON_PAYMENT_REVIEW"
+                          : ["COUPON_PAYMENT_REVIEW", "FIXED_PAYMENT_REVIEW"].includes(o.paymentStatus)
                             ? "Pago recibido · el estudio está revisando tu compra"
                             : o.paymentStatus === "REFUNDED" ? "Pago devuelto"
                             : o.paymentStatus === "TRANSFER_REJECTED" ? "Transferencia rechazada" : o.paymentStatus}

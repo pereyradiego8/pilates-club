@@ -193,6 +193,8 @@ export async function releaseFutureFixedHoldsTx(
 /**
  * Activa el Ciclo 1 o procesa la Renovación Anticipada (-8 a -10 días) aprobada por Webhook MP.
  */
+export class FixedPaymentNeedsReconciliation extends Error {}
+
 export async function activateOrRenewFixedSubscriptionTx(
   tx: DbTransaction,
   params: {
@@ -243,7 +245,7 @@ export async function activateOrRenewFixedSubscriptionTx(
     ["CANCEL_SCHEDULED", "CANCELLED", "EXPIRED_UNPAID"].includes(sub.status) ||
     (sub.currentServiceEnd && now > sub.currentServiceEnd)
   ) {
-    throw new Error("El abono está dado de baja o vencido. El pago requiere conciliación antes de asignar cupos.");
+    throw new FixedPaymentNeedsReconciliation("El abono está dado de baja o vencido. El pago requiere conciliación antes de asignar cupos.");
   }
   const isSimulatedEnrollment =
     params.simulateEnrollment && !sub.mpPreapprovalId && canSimulateFixedEnrollment();

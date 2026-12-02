@@ -541,7 +541,7 @@ export async function fulfillApprovedOrderTransaction(params: {
       throw new Error("La transferencia ya fue rechazada.");
     }
 
-    if (["APPROVED", "COUPON_PAYMENT_REVIEW", "REFUNDED"].includes(order.paymentStatus)) {
+    if (["APPROVED", "COUPON_PAYMENT_REVIEW", "FIXED_PAYMENT_REVIEW", "REFUNDED"].includes(order.paymentStatus)) {
       if (order.paymentMethod === "MERCADOPAGO" && order.mpPaymentId !== params.mpPaymentId) {
         throw new Error("La orden ya tiene registrado otro pago de Mercado Pago.");
       }

@@ -4,6 +4,7 @@ import { db } from "@/db";
 import {
   fixedSubscriptions,
   orders,
+  orderItems,
   users,
   webhookEvents,
 } from "@/db/schema";
@@ -14,7 +15,7 @@ import {
   verifyMercadoPagoWebhookSignature,
 } from "@/lib/mercadopago";
 import { fulfillApprovedOrderTransaction } from "@/server/services/booking-engine";
-import { activateOrRenewFixedSubscriptionTx } from "@/server/services/fixed-subscriptions-engine";
+import { activateOrRenewFixedSubscriptionTx, FixedPaymentNeedsReconciliation } from "@/server/services/fixed-subscriptions-engine";
 import { sendPackPurchaseWithSixHourPolicy } from "@/server/services/notifications";
 
 const STALE_PROCESSING_WINDOW_MS = 10 * 60 * 1000;
@@ -267,16 +268,59 @@ export async function POST(request: Request) {
         if (payStatus === "approved" || payStatus === "processed") {
           if (!authPayment.payment?.id) throw new Error("El débito todavía no tiene un pago confirmado.");
           const paymentId = String(authPayment.payment.id);
+          const [recordedReview] = await db.select({ id: orders.id })
+            .from(orders).innerJoin(orderItems, eq(orderItems.orderId, orders.id))
+            .where(and(
+              eq(orders.mpPaymentId, paymentId),
+              eq(orderItems.referenceId, sub.id),
+              eq(orderItems.itemType, "FIXED_SUBSCRIPTION_INIT"),
+              inArray(orders.paymentStatus, ["FIXED_PAYMENT_REVIEW", "REFUNDED"]),
+            )).limit(1);
+          if (recordedReview) {
+            await db.update(webhookEvents).set({ status: "PROCESSED", processedAt: new Date() })
+              .where(eq(webhookEvents.id, claimedWebhookEventId!));
+            return NextResponse.json({ duplicate: true });
+          }
           const receipt = await fetchMpPaymentById(paymentId);
           if (receipt.status !== "approved" || receipt.currency_id !== "ARS" ||
               Number(receipt.transaction_amount) !== sub.recurringAmountArs) {
             throw new Error("El débito no coincide con el importe aprobado del abono.");
           }
           const renewed = await db.transaction(async (tx) => {
-            return await activateOrRenewFixedSubscriptionTx(tx, {
-              subscriptionId: sub.id,
-              mpPaymentId: paymentId,
-            });
+            try {
+              return await activateOrRenewFixedSubscriptionTx(tx, {
+                subscriptionId: sub.id,
+                mpPaymentId: paymentId,
+              });
+            } catch (error) {
+              if (!(error instanceof FixedPaymentNeedsReconciliation)) throw error;
+
+              const [order] = await tx.insert(orders).values({
+                userId: sub.userId,
+                subtotalArs: sub.recurringAmountArs,
+                totalArs: sub.recurringAmountArs,
+                paymentMethod: "MERCADOPAGO",
+                paymentStatus: "FIXED_PAYMENT_REVIEW",
+                mpPaymentId: paymentId,
+                paidAt: receipt.date_approved ? new Date(receipt.date_approved) : new Date(),
+                termsVersionId: sub.termsVersionId,
+                termsVersion: sub.termsVersion,
+                termsAcceptedAt: sub.termsAcceptedAt,
+              }).onConflictDoNothing({ target: orders.mpPaymentId }).returning({ id: orders.id });
+
+              if (order) {
+                await tx.insert(orderItems).values({
+                  orderId: order.id,
+                  itemType: "FIXED_SUBSCRIPTION_INIT",
+                  referenceId: sub.id,
+                  titleSnapshot: "Renovación de horario fijo",
+                  quantity: 1,
+                  unitPriceArs: sub.recurringAmountArs,
+                  lineTotalArs: sub.recurringAmountArs,
+                });
+              }
+              return null;
+            }
           });
 
           const [student] = await db
@@ -285,7 +329,7 @@ export async function POST(request: Request) {
             .where(eq(users.id, sub.userId))
             .limit(1);
 
-          if (student) {
+          if (student && renewed) {
             await sendPackPurchaseWithSixHourPolicy({
               userId: student.id,
               fullName: student.fullName,

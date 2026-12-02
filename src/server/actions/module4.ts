@@ -505,24 +505,27 @@ export async function simulateSubscriptionLifecycleEventAction(
     };
   }
 }
-export async function reconcileCouponPaymentRefundAction(orderId: string) {
+export async function reconcileReviewedPaymentRefundAction(orderId: string) {
   try {
     await requireAdminOrStaff();
     const id = z.string().uuid().parse(orderId);
     const [order] = await db.select().from(orders).where(eq(orders.id, id));
     if (order?.paymentStatus === "REFUNDED") return { ok: true as const };
-    if (order?.paymentStatus !== "COUPON_PAYMENT_REVIEW" || !order.mpPaymentId) {
-      return { ok: false as const, error: "No hay un pago de cupón pendiente de revisión." };
+    if (!order?.mpPaymentId ||
+        !["COUPON_PAYMENT_REVIEW", "FIXED_PAYMENT_REVIEW"].includes(order.paymentStatus)) {
+      return { ok: false as const, error: "No hay un pago pendiente de revisión." };
     }
 
     const payment = await fetchMpPaymentById(order.mpPaymentId);
-    if (String(payment.id) !== order.mpPaymentId || payment.external_reference !== id ||
-        payment.status !== "refunded") {
+    if (String(payment.id) !== order.mpPaymentId ||
+        (order.paymentStatus === "COUPON_PAYMENT_REVIEW" && payment.external_reference !== id) ||
+        payment.status !== "refunded" || payment.currency_id !== "ARS" ||
+        Math.round(Number(payment.transaction_amount) * 100) !== order.totalArs * 100) {
       return { ok: false as const, error: "Mercado Pago todavía no confirma una devolución total." };
     }
 
     await db.update(orders).set({ paymentStatus: "REFUNDED" }).where(
-      and(eq(orders.id, id), eq(orders.paymentStatus, "COUPON_PAYMENT_REVIEW")),
+      and(eq(orders.id, id), eq(orders.paymentStatus, order.paymentStatus)),
     );
     revalidatePath("/admin/operacion");
     revalidatePath("/mi-cuenta");

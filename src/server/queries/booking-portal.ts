@@ -667,7 +667,7 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
         status: v.status,
         expiresAtIso: v.expiresAt.toISOString(),
       })),
-      couponPaymentsInReview: [],
+      paymentsInReview: [],
       pendingTransferOrders: demo.orders
         .filter((o) => o.paymentStatus === "UNDER_REVIEW")
         .map((o) => ({
@@ -686,7 +686,7 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
     activePackBalances,
     voucherRows,
     pendingTransfers,
-    couponPaymentsInReview,
+    paymentsInReview,
   ] = await Promise.all([
     db
       .select({
@@ -758,9 +758,10 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
       orderNumber: orders.orderNumber,
       totalArs: orders.totalArs,
       mpPaymentId: orders.mpPaymentId,
+      paymentStatus: orders.paymentStatus,
       studentName: users.fullName,
     }).from(orders).innerJoin(users, eq(orders.userId, users.id))
-      .where(eq(orders.paymentStatus, "COUPON_PAYMENT_REVIEW"))
+      .where(inArray(orders.paymentStatus, ["COUPON_PAYMENT_REVIEW", "FIXED_PAYMENT_REVIEW"]))
       .orderBy(desc(orders.paidAt)),
   ]);
 
@@ -808,7 +809,7 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
       ...v,
       expiresAtIso: v.expiresAt.toISOString(),
     })),
-    couponPaymentsInReview,
+    paymentsInReview,
     pendingTransferOrders: pendingTransfers.map((p) => ({
       ...p,
       transferReference: p.transferReference ?? "",
