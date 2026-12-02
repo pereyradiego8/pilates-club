@@ -762,6 +762,7 @@ export async function PUT(request: Request) {
   await fulfillApprovedOrderTransaction({
     orderId: body.orderId,
     mpPaymentId: `SANDBOX-${Date.now()}`,
+    simulateFixedEnrollment: true,
   });
 
   return NextResponse.json({ ok: true });

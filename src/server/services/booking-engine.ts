@@ -517,6 +517,7 @@ export async function fulfillApprovedOrderTransaction(params: {
   mpPaymentId: string;
   providerApprovedAt?: Date;
   bankTransferApproval?: true;
+  simulateFixedEnrollment?: true;
 }) {
   const outcome = await db.transaction(async (tx) => {
     const [order] = await tx
@@ -648,6 +649,7 @@ export async function fulfillApprovedOrderTransaction(params: {
           subscriptionId: item.referenceId,
           orderId: order.id,
           mpPaymentId: params.mpPaymentId,
+          simulateEnrollment: params.simulateFixedEnrollment,
         });
         creditedPackMeta = {
           name: `${subActivation.packName} (Horario Fijo)`,

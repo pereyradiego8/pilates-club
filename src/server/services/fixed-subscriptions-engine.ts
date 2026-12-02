@@ -199,6 +199,7 @@ export async function activateOrRenewFixedSubscriptionTx(
     subscriptionId: string;
     orderId?: string;
     mpPaymentId: string;
+    simulateEnrollment?: boolean;
   }
 ) {
   const [sub] = await tx
@@ -244,7 +245,9 @@ export async function activateOrRenewFixedSubscriptionTx(
   ) {
     throw new Error("El abono está dado de baja o vencido. El pago requiere conciliación antes de asignar cupos.");
   }
-  if (!sub.currentServiceEnd && !canSimulateFixedEnrollment()) {
+  const isSimulatedEnrollment =
+    params.simulateEnrollment && !sub.mpPreapprovalId && canSimulateFixedEnrollment();
+  if (!sub.currentServiceEnd && !isSimulatedEnrollment) {
     if (!sub.mpPreapprovalId) throw new Error("El primer ciclo requiere un mandato autorizado.");
     const mandate = await getMpMandate(sub.mpPreapprovalId);
     if (mandate.status !== "authorized" || mandate.external_reference !== sub.id ||
