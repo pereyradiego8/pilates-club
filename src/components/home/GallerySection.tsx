@@ -1,3 +1,4 @@
+import { DeferredEditorialImage } from "./EditorialImage";
 export interface PublicGalleryItem {
   id: string;
   mediaType: string;
@@ -37,7 +38,8 @@ export function GallerySection({ items }: { items: PublicGalleryItem[] }) {
                   className="h-full w-full object-cover"
                 />
               ) : (
-                <img
+                <DeferredEditorialImage
+                  sizes="(min-width: 768px) 33vw, 100vw"
                   src={item.mediaUrl}
                   alt={item.caption ?? "Espacio Pilates Club"}
                   className="h-full w-full object-cover transition-transform duration-700 group-hover:scale-105"

@@ -1,3 +1,4 @@
+import { DeferredEditorialImage } from "./EditorialImage";
 import Link from "next/link";
 import { Calendar } from "lucide-react";
 import { formatCurrencyARS, formatDateAR, formatTimeAR } from "@/lib/timezone";
@@ -56,7 +57,8 @@ export function EventsSection({ events }: { events: PublicEventItem[] }) {
               <div>
                 <div className="relative h-52 bg-canvas overflow-hidden">
                   {ev.coverImageUrl && (
-                    <img
+                    <DeferredEditorialImage
+                      sizes="(min-width: 1024px) 33vw, calc(100vw - 40px)"
                       src={ev.coverImageUrl}
                       alt={ev.title}
                       className={`h-full w-full object-cover ${

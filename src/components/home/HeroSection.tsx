@@ -1,3 +1,4 @@
+import { EditorialImage } from "./EditorialImage";
 import Link from "next/link";
 import { MapPin, Sparkles } from "lucide-react";
 import type { HeroCmsContent } from "@/lib/fallback-data";
@@ -17,10 +18,12 @@ export function HeroSection({ content }: { content: HeroCmsContent }) {
             className="absolute inset-0 h-full w-full object-cover"
           />
         ) : (
-          <img
+          <EditorialImage
+            priority
+            sizes="100vw"
             src={content.heroImageUrl}
             alt={content.brandName}
-            className="absolute inset-0 h-full w-full object-cover object-center"
+            className="object-cover object-center"
           />
         )}
 

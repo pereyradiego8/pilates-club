@@ -1,3 +1,4 @@
+import { DeferredEditorialImage } from "./EditorialImage";
 import type { AboutCmsContent } from "@/lib/fallback-data";
 
 export function AboutStudioSection({ content }: { content: AboutCmsContent }) {
@@ -39,7 +40,8 @@ export function AboutStudioSection({ content }: { content: AboutCmsContent }) {
 
         <div className="lg:col-span-6">
           <div className="relative overflow-hidden rounded-2xl border border-border shadow-card aspect-[4/5] sm:aspect-[5/5]">
-            <img
+            <DeferredEditorialImage
+              sizes="(min-width: 768px) 50vw, 100vw"
               src={content.imageUrl}
               alt="Interior de Pilates Club en Recoleta"
               className="h-full w-full object-cover"
