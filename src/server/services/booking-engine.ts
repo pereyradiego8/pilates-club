@@ -45,6 +45,7 @@ async function consumeCreditsFromUserPacksTx(
     userId: string;
     bookingIdsWithTitles: Array<{ bookingId: string; label: string }>;
     now?: Date;
+    performedBy?: string;
   }
 ): Promise<Array<{ bookingId: string; userPackId: string }>> {
   const now = params.now ?? new Date();
@@ -129,7 +130,7 @@ async function consumeCreditsFromUserPacksTx(
       delta: -1,
       balanceAfter: newRemaining,
       notes: item.label,
-      performedBy: params.userId,
+      performedBy: params.performedBy ?? params.userId,
     });
 
     assignments.push({
@@ -145,6 +146,7 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
   userId: string;
   classSessionIds: string[];
   acceptedTermsVersion: number;
+  staffOverride?: { actorId: string; reason: string };
 }) {
   const uniqueSortedSessionIds = Array.from(
     new Set(params.classSessionIds)
@@ -158,11 +160,15 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
 
     // Serializa reservas concurrentes de una misma alumna, incluso cuando
     // los turnos seleccionados son sesiones distintas que podrían superponerse.
-    await tx
-      .select({ id: users.id })
+    const [studentProfile] = await tx
+      .select({ role: users.role })
       .from(users)
       .where(eq(users.id, params.userId))
       .for("update");
+
+    if (params.staffOverride && studentProfile?.role !== "ALUMNA") {
+      throw new Error("Seleccioná una alumna válida.");
+    }
 
     const lockedSessions = await tx
       .select()
@@ -220,7 +226,7 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
     const legalMeta = await recordLegalTermsAcceptance(tx, {
       userId: params.userId,
       acceptedTermsVersionNumber: params.acceptedTermsVersion,
-      contextType: "BOOKING_CONFIRM",
+      contextType: params.staffOverride ? "STAFF_BOOKING_CONFIRM" : "BOOKING_CONFIRM",
       referenceId: batchId,
     });
 
@@ -257,13 +263,16 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
 
       insertedBookingMeta.push({
         bookingId,
-        label: `Reserva turno ${sess.startsAt.toISOString()}`,
+        label: params.staffOverride
+          ? `Reserva excepcional: ${params.staffOverride.reason}`
+          : `Reserva turno ${sess.startsAt.toISOString()}`,
       });
     }
 
     const packAssignments = await consumeCreditsFromUserPacksTx(tx, {
       userId: params.userId,
       bookingIdsWithTitles: insertedBookingMeta,
+      performedBy: params.staffOverride?.actorId,
     });
 
     for (const assign of packAssignments) {

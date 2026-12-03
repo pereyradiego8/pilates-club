@@ -5,10 +5,9 @@ import { voucherStatusLabel } from "@/lib/vouchers";
 import { useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Check, Gift, Search, UserX } from "lucide-react";
+import { Check, Gift, UserX } from "lucide-react";
 import { formatCurrencyARS, formatDateAR, formatTimeAR } from "@/lib/timezone";
 import {
-  adminManualSessionAdjustmentAction,
   markBookingAttendanceAction,
 } from "@/server/actions/bookings";
 import {
@@ -34,13 +33,6 @@ interface AdminOperationsProps {
       status: string;
     }>;
   }>;
-  students: Array<{
-    id: string;
-    fullName: string;
-    email: string;
-    phoneE164: string;
-    activeSessionsRemaining: number;
-  }>;
   vouchers: Array<{
     id: string;
     voucherCode: string;
@@ -65,24 +57,13 @@ interface AdminOperationsProps {
 export function AdminOperationsClient({
   selectedDateAR,
   sessions,
-  students,
   vouchers,
   pendingTransferOrders,
   paymentsInReview,
 }: AdminOperationsProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
-  const [query, setQuery] = useState("");
-  const [adjustUserId, setAdjustUserId] = useState(students[0]?.id ?? "");
-  const [adjustDelta, setAdjustDelta] = useState(1);
-  const [adjustReason, setAdjustReason] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
-
-  const filteredStudents = students.filter(
-    (s) =>
-      s.fullName.toLowerCase().includes(query.toLowerCase()) ||
-      s.email.toLowerCase().includes(query.toLowerCase())
-  );
 
   return (
     <div className="space-y-10">
@@ -101,9 +82,11 @@ export function AdminOperationsClient({
           <input
             type="date"
             value={selectedDateAR}
-            onChange={(e) =>
-              router.push(`/admin/operacion?fecha=${e.target.value}`)
-            }
+            onChange={(e) => {
+              const params = new URLSearchParams(window.location.search);
+              params.set("fecha", e.target.value);
+              router.push(`/admin/operacion?${params}`);
+            }}
             className="rounded-xl border border-border bg-surface px-3.5 py-2 text-xs"
           />
         </div>
@@ -359,102 +342,6 @@ export function AdminOperationsClient({
         )}
       </section>
 
-      {/* 3. DIRECTORIO Y AJUSTES */}
-      <div className="grid gap-6 lg:grid-cols-12">
-        <section className="lg:col-span-7 card-editorial p-6 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="text-2xl font-serif">Directorio de Alumnas</h2>
-            <div className="relative">
-              <Search className="h-3.5 w-3.5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Buscar por nombre o email..."
-                className="rounded-pill border border-border bg-canvas/50 pl-8 pr-3.5 py-1.5 text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="divide-y divide-border max-h-72 overflow-y-auto text-xs">
-            {filteredStudents.map((st) => (
-              <div
-                key={st.id}
-                className="py-2.5 flex items-center justify-between gap-3"
-              >
-                <div>
-                  <p className="font-semibold text-ink">{st.fullName}</p>
-                  <p className="text-ink-muted">
-                    {st.email} {st.phoneE164 ? `· ${st.phoneE164}` : ""}
-                  </p>
-                </div>
-                <span className="rounded-pill bg-status-availableBg text-status-available px-3 py-1 font-semibold">
-                  {st.activeSessionsRemaining} sesiones a favor
-                </span>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <section className="lg:col-span-5 card-editorial p-6 space-y-4">
-          <h2 className="text-2xl font-serif">
-            Ajuste Excepcional de Sesiones
-          </h2>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              startTransition(async () => {
-                const res = await adminManualSessionAdjustmentAction({
-                  userId: adjustUserId,
-                  deltaSessions: adjustDelta,
-                  reason: adjustReason,
-                });
-                if (res.ok) setAdjustReason("");
-                setFeedback(
-                  res.ok
-                    ? "Ajuste registrado en el libro mayor de sesiones."
-                    : res.error
-                );
-              });
-            }}
-            className="space-y-3"
-          >
-            <select
-              value={adjustUserId}
-              onChange={(e) => setAdjustUserId(e.target.value)}
-              className="w-full rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
-            >
-              {students.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.fullName} ({s.email})
-                </option>
-              ))}
-            </select>
-
-            <input
-              type="number"
-              value={adjustDelta}
-              onChange={(e) => setAdjustDelta(Number(e.target.value))}
-              className="w-full rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
-            />
-
-            <input
-              required
-              value={adjustReason}
-              onChange={(e) => setAdjustReason(e.target.value)}
-              placeholder="Motivo obligatorio (ej. Cortesía certificado médico)"
-              className="w-full rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
-            />
-
-            <button
-              type="submit"
-              disabled={isPending}
-              className="btn-secondary w-full !min-h-[40px] text-xs"
-            >
-              Aplicar ajuste auditado
-            </button>
-          </form>
-        </section>
-      </div>
     </div>
   );
 }

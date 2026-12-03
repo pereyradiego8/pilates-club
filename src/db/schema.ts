@@ -132,7 +132,7 @@ export const termsAcceptances = pgTable("terms_acceptances", {
   userId: uuid("user_id").notNull().references(() => users.id),
   termsVersionId: uuid("terms_version_id").notNull().references(() => termsVersions.id),
   termsVersion: integer("terms_version").notNull(),
-  contextType: text("context_type").notNull(), // 'ORDER_CHECKOUT' | 'BOOKING_CONFIRM'
+  contextType: text("context_type").notNull(), // 'ORDER_CHECKOUT' | 'BOOKING_CONFIRM' | 'STAFF_BOOKING_CONFIRM'
   referenceId: uuid("reference_id").notNull(),
   acceptedAt: timestamp("accepted_at", { withTimezone: true }).notNull().defaultNow(),
   ipAddress: inet("ip_address"),

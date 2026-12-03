@@ -7,6 +7,7 @@ interface TermsAcceptanceCheckboxProps {
   title: string;
   contentMarkdown: string;
   checked: boolean;
+  staffAttestation?: boolean;
   purpose?: "la compra" | "la reserva";
   onCheckedChange: (checked: boolean) => void;
 }
@@ -16,6 +17,7 @@ export function TermsAcceptanceCheckbox({
   title,
   contentMarkdown,
   checked,
+  staffAttestation,
   purpose,
   onCheckedChange,
 }: TermsAcceptanceCheckboxProps) {
@@ -37,8 +39,9 @@ export function TermsAcceptanceCheckbox({
           onChange={(e) => onCheckedChange(e.target.checked)}
           className="h-5 w-5 shrink-0 accent-[#262523]"
         />
-        Leí y acepto los Términos y Condiciones{purpose ? ` de ${purpose}` : ""}
-        .
+        {staffAttestation
+          ? "Confirmo que la alumna aceptó los Términos y Condiciones vigentes para este turno."
+          : `Leí y acepto los Términos y Condiciones${purpose ? ` de ${purpose}` : ""}.`}
       </label>
       <button
         type="button"

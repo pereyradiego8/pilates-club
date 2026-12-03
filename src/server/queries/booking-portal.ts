@@ -639,6 +639,7 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
         startsAtIso: s.startsAt.toISOString(),
         capacityTotal: s.capacityTotal,
         seatsOccupied: s.seatsOccupied,
+        status: "SCHEDULED" as const,
         attendees: demo.bookings
           .filter(
             (b) =>
@@ -657,18 +658,6 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
       isLiveDb: false,
       selectedDateAR: targetStr,
       sessions: daySessions,
-      students: [
-        {
-          id: demo.profile.id,
-          fullName: demo.profile.fullName,
-          email: demo.profile.email,
-          phoneE164: demo.profile.phoneE164,
-          activeSessionsRemaining: demo.userPacks.reduce(
-            (s, p) => s + p.sessionsRemaining,
-            0
-          ),
-        },
-      ],
       vouchers: demo.vouchers.map((v) => ({
         id: v.id,
         voucherCode: v.voucherCode,
@@ -693,8 +682,6 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
 
   const [
     sessionsRows,
-    allStudents,
-    activePackBalances,
     voucherRows,
     pendingTransfers,
     paymentsInReview,
@@ -707,6 +694,7 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
         startsAt: classSessions.startsAt,
         capacityTotal: classSessions.capacityTotal,
         seatsOccupied: classSessions.seatsOccupied,
+        status: classSessions.status,
       })
       .from(classSessions)
       .innerJoin(disciplines, eq(classSessions.disciplineId, disciplines.id))
@@ -718,25 +706,6 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
         )
       )
       .orderBy(asc(classSessions.startsAt)),
-    db
-      .select({
-        id: users.id,
-        fullName: users.fullName,
-        email: users.email,
-        phoneE164: users.phoneE164,
-      })
-      .from(users)
-      .where(eq(users.role, "ALUMNA"))
-      .orderBy(asc(users.fullName))
-      .limit(100),
-    db
-      .select({
-        userId: userPacks.userId,
-        rem: sql<number>`COALESCE(SUM(${userPacks.sessionsRemaining}), 0)::int`,
-      })
-      .from(userPacks)
-      .where(inArray(userPacks.status, ["ACTIVE", "PENDING_FIRST_USE"]))
-      .groupBy(userPacks.userId),
     db
       .select({
         id: addonVouchers.id,
@@ -793,8 +762,6 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
           .where(inArray(bookings.classSessionId, sessionIds))
       : [];
 
-  const balanceMap = new Map(activePackBalances.map((b) => [b.userId, b.rem]));
-
   return {
     isLiveDb: true,
     selectedDateAR: targetStr,
@@ -805,17 +772,11 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
       startsAtIso: s.startsAt.toISOString(),
       capacityTotal: s.capacityTotal,
       seatsOccupied: s.seatsOccupied,
+      status: s.status,
       attendees: attendeesRows.filter(
         (a) =>
           a.classSessionId === s.id && a.status !== "CANCELLED_EARLY_RECOVERED"
       ),
-    })),
-    students: allStudents.map((st) => ({
-      id: st.id,
-      fullName: st.fullName,
-      email: st.email,
-      phoneE164: st.phoneE164 ?? "",
-      activeSessionsRemaining: balanceMap.get(st.id) ?? 0,
     })),
     vouchers: voucherRows.map((v) => ({
       ...v,

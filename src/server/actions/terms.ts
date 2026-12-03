@@ -108,7 +108,7 @@ export async function recordLegalTermsAcceptance(
   params: {
     userId: string;
     acceptedTermsVersionNumber: number;
-    contextType: "ORDER_CHECKOUT" | "BOOKING_CONFIRM";
+    contextType: "ORDER_CHECKOUT" | "BOOKING_CONFIRM" | "STAFF_BOOKING_CONFIRM";
     referenceId: string;
   }
 ) {
