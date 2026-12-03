@@ -1,6 +1,7 @@
 "use client";
 
 import { useId, useRef } from "react";
+import { keepDialogFocus } from "@/lib/dialog-focus";
 
 interface TermsAcceptanceCheckboxProps {
   versionNumber: number;
@@ -22,6 +23,8 @@ export function TermsAcceptanceCheckbox({
   onCheckedChange,
 }: TermsAcceptanceCheckboxProps) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
   if (!versionNumber)
     return (
@@ -44,30 +47,39 @@ export function TermsAcceptanceCheckbox({
           : `Leí y acepto los Términos y Condiciones${purpose ? ` de ${purpose}` : ""}.`}
       </label>
       <button
+        ref={opener}
         type="button"
-        onClick={() => dialog.current?.showModal()}
-        className="ml-8 text-xs underline underline-offset-2"
+        aria-label={`Leer términos${purpose ? ` de ${purpose}` : ""} (v${versionNumber})`}
+        aria-haspopup="dialog"
+        onClick={() => {
+          dialog.current?.showModal();
+          heading.current?.focus();
+        }}
+        className="ml-8 inline-flex min-h-11 min-w-11 items-center rounded px-1 text-xs underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
       >
         Leer términos (v{versionNumber})
       </button>
       <dialog
         ref={dialog}
         aria-labelledby={titleId}
-        className="m-auto w-[min(92vw,40rem)] max-h-[85dvh] rounded-editorial border border-border p-5 backdrop:bg-black/50"
+        onKeyDown={keepDialogFocus}
+        onClose={() => opener.current?.focus({ preventScroll: true })}
+        onCancel={(event) => event.stopPropagation()}
+        className="m-auto max-h-[85dvh] w-[min(92vw,40rem)] overflow-hidden rounded-editorial border border-border bg-surface p-0 backdrop:bg-black/50"
       >
-        <h3 id={titleId} className="font-serif text-xl">
-          {title} · v{versionNumber}
-        </h3>
-        <div className="my-4 whitespace-pre-line text-sm leading-relaxed">
-          {contentMarkdown}
+        <div className="flex max-h-[85dvh] flex-col">
+          <h3 ref={heading} id={titleId} tabIndex={-1} className="px-5 pt-5 font-serif text-xl">
+            {title} · v{versionNumber}
+          </h3>
+          <div className="min-h-0 overflow-y-auto overscroll-contain whitespace-pre-line px-5 py-4 text-sm leading-relaxed">
+            {contentMarkdown}
+          </div>
+          <div className="border-t border-border p-4">
+            <button type="button" className="btn-secondary" onClick={() => dialog.current?.close()}>
+              Volver
+            </button>
+          </div>
         </div>
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={() => dialog.current?.close()}
-        >
-          Volver
-        </button>
       </dialog>
     </div>
   );

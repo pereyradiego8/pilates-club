@@ -1,8 +1,9 @@
 "use client";
 
 import { maxTransferReceiptBytes, transferReceiptExtensions } from "@/lib/transfer-receipt";
-import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
+import { BookingDialog } from "./BookingDialog";
 import { useRouter } from "next/navigation";
 import { format } from "date-fns";
 import { es } from "date-fns/locale";
@@ -159,6 +160,11 @@ export function BookingExplorerClient({
     null
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const checkoutTitleId = useId();
+  const detailTitleId = useId();
+  const checkoutButton = useRef<HTMLButtonElement>(null);
+  const checkoutOpener = useRef<HTMLButtonElement | null>(null);
+  const detailOpener = useRef<HTMLButtonElement | null>(null);
   const [acceptedPurchase, setAcceptedPurchase] = useState("");
   const [acceptedBooking, setAcceptedBooking] = useState("");
 
@@ -480,10 +486,10 @@ export function BookingExplorerClient({
         <div
           className={`rounded-editorial border px-4 py-3 text-sm flex items-center justify-between gap-3 ${
             toast.type === "ok"
-              ? "bg-status-availableBg border-status-available/30 text-status-available"
+              ? "bg-status-availableBg border-status-available/30 text-[#3C5B40]"
               : toast.type === "warn"
-              ? "bg-status-waitlistBg border-status-waitlist/40 text-status-waitlist"
-              : "bg-status-soldoutBg border-status-soldout/40 text-status-soldout"
+              ? "bg-status-waitlistBg border-status-waitlist/40 text-[#775400]"
+              : "bg-status-soldoutBg border-status-soldout/40 text-[#7E4232]"
           }`}
         >
           <span>{toast.text}</span>
@@ -536,7 +542,8 @@ export function BookingExplorerClient({
 
           <button
             type="button"
-            onClick={() => setDrawerOpen(true)}
+            ref={checkoutButton}
+            onClick={(event) => { checkoutOpener.current = event.currentTarget; setDrawerOpen(true); }}
             className="btn-primary !min-h-[40px] !px-4 text-xs gap-2"
           >
             <ShoppingBag className="h-3.5 w-3.5" />
@@ -691,15 +698,15 @@ export function BookingExplorerClient({
                       · {formatDateAR(sess.startsAtIso, "EEE d MMM")}
                     </span>
                     {sess.alreadyBookedByMe ? (
-                      <span className="rounded-pill bg-status-availableBg text-status-available px-2.5 py-0.5 text-[11px] font-semibold">
+                      <span className="rounded-pill bg-status-availableBg text-[#3C5B40] px-2.5 py-0.5 text-[11px] font-semibold">
                         Ya reservada
                       </span>
                     ) : isFull ? (
-                      <span className="rounded-pill bg-status-waitlistBg text-status-waitlist px-2.5 py-0.5 text-[11px] font-semibold">
+                      <span className="rounded-pill bg-status-waitlistBg text-[#775400] px-2.5 py-0.5 text-[11px] font-semibold">
                         Completa · Lista de espera ({sess.waitlistCount})
                       </span>
                     ) : (
-                      <span className="rounded-pill bg-status-availableBg text-status-available px-2.5 py-0.5 text-[11px] font-medium">
+                      <span className="rounded-pill bg-status-availableBg text-[#3C5B40] px-2.5 py-0.5 text-[11px] font-medium">
                         {sess.seatsAvailable}{" "}
                         {sess.seatsAvailable === 1
                           ? "última cama"
@@ -725,7 +732,7 @@ export function BookingExplorerClient({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setDetailSession(sess)}
+                      onClick={(event) => { detailOpener.current = event.currentTarget; setDetailSession(sess); }}
                       className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-ink"
                     >
                       <Info className="h-3 w-3" />
@@ -747,7 +754,7 @@ export function BookingExplorerClient({
                       type="button"
                       disabled={isPending || sess.alreadyWaitlistedByMe}
                       onClick={() => handleJoinWaitlist(sess.id)}
-                      className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 rounded-pill border border-status-waitlist/50 bg-status-waitlistBg text-status-waitlist text-xs font-semibold w-full sm:w-auto hover:bg-status-waitlist/15 disabled:opacity-60"
+                      className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 rounded-pill border border-status-waitlist/50 bg-status-waitlistBg text-[#775400] text-xs font-semibold w-full sm:w-auto hover:bg-status-waitlist/15 disabled:opacity-60"
                     >
                       <BellRing className="h-3.5 w-3.5" />
                       {sess.alreadyWaitlistedByMe
@@ -799,7 +806,7 @@ export function BookingExplorerClient({
             </div>
             <button
               type="button"
-              onClick={() => setDrawerOpen(true)}
+              onClick={(event) => { checkoutOpener.current = event.currentTarget; setDrawerOpen(true); }}
               className="btn-primary !min-h-[42px] !px-5 text-xs shrink-0"
             >
               Revisar y confirmar →
@@ -810,30 +817,28 @@ export function BookingExplorerClient({
 
       {/* MODAL DETALLE DE CLASE */}
       {detailSession && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-ink/50 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => setDetailSession(null)}
+        <BookingDialog
+          labelledBy={detailTitleId}
+          opener={detailOpener.current}
+          onDismiss={() => setDetailSession(null)}
+          className="fixed inset-x-0 bottom-0 top-auto m-0 max-h-[85dvh] w-full max-w-none rounded-t-2xl bg-surface p-0 shadow-floating backdrop:bg-ink/50 sm:inset-0 sm:m-auto sm:max-w-md sm:rounded-editorial"
         >
-          <div
-            className="w-full sm:max-w-md rounded-t-2xl sm:rounded-editorial bg-surface border border-border p-6 space-y-4 shadow-floating"
-            onClick={(e) => e.stopPropagation()}
-          >
+          {(dismiss) => <div className="space-y-4 p-6">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <p className="text-xs text-ink-muted capitalize">
                   {formatDateAR(detailSession.startsAtIso)} ·{" "}
                   {formatTimeAR(detailSession.startsAtIso)}
                 </p>
-                <h3 className="text-2xl font-serif mt-0.5">
+                <h3 id={detailTitleId} className="text-2xl font-serif mt-0.5">
                   {detailSession.disciplineName}
                 </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setDetailSession(null)}
-                className="p-1.5 rounded-full hover:bg-canvas"
+                onClick={dismiss}
+                aria-label="Cerrar detalle de clase"
+                className="inline-grid h-11 w-11 shrink-0 place-items-center rounded-full hover:bg-canvas focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -861,46 +866,43 @@ export function BookingExplorerClient({
 
             <button
               type="button"
-              onClick={() => setDetailSession(null)}
+              onClick={dismiss}
               className="btn-secondary w-full"
             >
               Cerrar
             </button>
-          </div>
-        </div>
+          </div>}
+        </BookingDialog>
       )}
 
       {/* DRAWER DE CHECKOUT COMPLETO CON UPSELLS SPA ESTILO PEDIDOSYA + CUPÓN */}
       {drawerOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex justify-end bg-ink/50 backdrop-blur-sm"
-          onClick={closeCheckout}
+        <BookingDialog
+          labelledBy={checkoutTitleId}
+          opener={checkoutOpener.current ?? checkoutButton.current}
+          onDismiss={closeCheckout}
+          className="fixed inset-y-0 left-auto right-0 m-0 h-dvh max-h-none w-full max-w-xl overflow-hidden border-l border-border bg-surface p-0 shadow-floating backdrop:bg-ink/50"
         >
-          <div
-            className="w-full max-w-xl bg-surface h-full flex flex-col justify-between border-l border-border shadow-floating"
-            onClick={(e) => e.stopPropagation()}
-          >
+          {(dismiss) => <div className="flex h-full flex-col justify-between">
             {reviewNotice && <p role="status" className="shrink-0 border-b border-border bg-canvas px-5 py-2 text-sm">{reviewNotice}</p>}
             <div className="flex items-center justify-between px-6 py-4 border-b border-border">
               <div>
-                <h2 className="text-2xl font-serif">Tu selección</h2>
+                <h2 id={checkoutTitleId} className="text-2xl font-serif">Tu selección</h2>
                 <p className="text-xs text-ink-muted">
                   Sesiones disponibles hoy: <strong>{usableCredits}</strong>
                 </p>
               </div>
               <button
                 type="button"
-                onClick={closeCheckout}
-                aria-label="Cerrar resumen"
-                className="p-2 rounded-full hover:bg-canvas"
+                onClick={dismiss}
+                aria-label="Cerrar checkout"
+                className="grid h-11 w-11 shrink-0 place-items-center rounded-full hover:bg-canvas focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
+            <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6">
               {/* 1. Turnos en carrito */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -944,8 +946,8 @@ export function BookingExplorerClient({
                         <button
                           type="button"
                           onClick={() => removeClass(item.classSessionId)}
-                          className="text-status-soldout p-1.5"
-                          aria-label="Quitar turno"
+                          className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-[#7E4232] focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
+                          aria-label={`Quitar turno de ${item.disciplineName} del ${formatDateAR(item.startsAtIso)} a las ${formatTimeAR(item.startsAtIso)}`}
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -1055,7 +1057,7 @@ export function BookingExplorerClient({
                             return (
                               <div
                                 key={addon.id}
-                                className={`rounded-xl border p-3 bg-surface flex items-center justify-between gap-3 transition-all ${
+                                className={`rounded-xl border p-3 bg-surface flex flex-wrap items-center justify-between gap-3 transition-all ${
                                   qty > 0
                                     ? "border-ink ring-1 ring-ink"
                                     : "border-border"
@@ -1082,53 +1084,29 @@ export function BookingExplorerClient({
                                   </div>
                                 </div>
 
-                                {qty === 0 ? (
+                                <div className="inline-flex shrink-0 items-center gap-1 rounded-pill border border-ink bg-canvas">
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      updateAddonQty(
-                                        addon.id,
-                                        1,
-                                        addon.maxQtyPerOrder
-                                      )
-                                    }
-                                    className="rounded-pill bg-brand hover:bg-brand-hover px-3.5 py-1.5 text-xs font-semibold text-ink shrink-0 transition-colors"
+                                    aria-label={`Quitar una unidad de ${addon.title}`}
+                                    aria-disabled={qty === 0}
+                                    onClick={() => { if (qty > 0) updateAddonQty(addon.id, -1, addon.maxQtyPerOrder); }}
+                                    className="grid h-11 w-11 place-items-center rounded-full text-ink aria-disabled:text-ink-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
                                   >
-                                    + Sumar
+                                    <Minus aria-hidden="true" className="h-4 w-4" />
                                   </button>
-                                ) : (
-                                  <div className="inline-flex items-center gap-2 rounded-pill border border-ink bg-canvas px-2 py-1 shrink-0">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        updateAddonQty(
-                                          addon.id,
-                                          -1,
-                                          addon.maxQtyPerOrder
-                                        )
-                                      }
-                                      className="p-0.5 text-ink"
-                                    >
-                                      <Minus className="h-3.5 w-3.5" />
-                                    </button>
-                                    <span className="text-xs font-semibold w-4 text-center">
-                                      {qty}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        updateAddonQty(
-                                          addon.id,
-                                          1,
-                                          addon.maxQtyPerOrder
-                                        )
-                                      }
-                                      className="p-0.5 text-ink"
-                                    >
-                                      <Plus className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                )}
+                                  <span role="status" aria-label={`Cantidad de ${addon.title}`} className="w-4 text-center text-xs font-semibold">
+                                    {qty}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Sumar una unidad de ${addon.title}`}
+                                    aria-disabled={qty >= addon.maxQtyPerOrder}
+                                    onClick={() => { if (qty < addon.maxQtyPerOrder) updateAddonQty(addon.id, 1, addon.maxQtyPerOrder); }}
+                                    className="grid h-11 w-11 place-items-center rounded-full text-ink aria-disabled:text-ink-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
+                                  >
+                                    <Plus aria-hidden="true" className="h-4 w-4" />
+                                  </button>
+                                </div>
                               </div>
                             );
                           })}
@@ -1324,8 +1302,8 @@ export function BookingExplorerClient({
                 </button>
               )}
             </div>
-          </div>
-        </div>
+          </div>}
+        </BookingDialog>
       )}
     </div>
   );
