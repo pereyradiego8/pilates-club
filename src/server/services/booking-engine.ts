@@ -845,8 +845,6 @@ export async function fulfillApprovedOrderTransaction(params: {
       partnerName: v.partnerName,
       partnerEmail: v.partnerEmail,
       partnerWhatsapp: v.partnerWhatsapp,
-      studentName: outcome.student.fullName,
-      studentEmail: outcome.student.email,
     });
   }
 

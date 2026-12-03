@@ -759,8 +759,6 @@ export async function PUT(request: Request) {
           partnerName: v.partnerName,
           partnerEmail: "pilatesclubb@gmail.com",
           partnerWhatsapp: "+5491141811763",
-          studentName: demo.profile.fullName,
-          studentEmail: demo.profile.email,
         });
       }
     }

@@ -1,3 +1,4 @@
+import { canShowCatalogFixtures } from "@/lib/integration-env";
 import { TZDate } from "@date-fns/tz";
 import { addDays } from "date-fns";
 import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -576,6 +577,7 @@ export async function getVoucherByCode(code: string) {
   const cleanCode = code.trim().toUpperCase();
 
   if (!isDatabaseConfigured()) {
+    if (!canShowCatalogFixtures()) return null;
     const demo = getDemoState();
     const found = demo.vouchers.find((v) => v.voucherCode === cleanCode);
     if (!found) return null;
@@ -586,7 +588,6 @@ export async function getVoucherByCode(code: string) {
       conditionsText: found.conditionsText,
       status: found.status,
       expiresAtIso: found.expiresAt.toISOString(),
-      createdAtIso: found.createdAt.toISOString(),
     };
   }
 
@@ -595,7 +596,6 @@ export async function getVoucherByCode(code: string) {
       voucherCode: addonVouchers.voucherCode,
       status: addonVouchers.status,
       expiresAt: addonVouchers.expiresAt,
-      createdAt: addonVouchers.createdAt,
       addonTitle: orderItems.titleSnapshot,
       partnerName: sql<string>`coalesce(${orderItems.metadata}->>'partnerName', ${checkoutAddons.partnerName})`,
       conditionsText: sql<string>`coalesce(${orderItems.metadata}->>'conditionsText', ${checkoutAddons.conditionsText})`,
@@ -607,11 +607,8 @@ export async function getVoucherByCode(code: string) {
     .limit(1);
 
   if (!row) return null;
-  return {
-    ...row,
-    expiresAtIso: row.expiresAt.toISOString(),
-    createdAtIso: row.createdAt.toISOString(),
-  };
+  const { expiresAt, ...publicVoucher } = row;
+  return { ...publicVoucher, expiresAtIso: expiresAt.toISOString() };
 }
 
 export async function getAdminDailyOperationsData(dateStringAR?: string) {

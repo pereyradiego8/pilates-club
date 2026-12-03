@@ -357,13 +357,10 @@ export async function sendPartnerAddonSaleAlert(params: {
   partnerName: string;
   partnerEmail: string;
   partnerWhatsapp?: string | null;
-  studentName: string;
-  studentEmail: string;
 }) {
   const lines = [
     "✨ *Nuevo Extra Vendido en Checkout Pilates Club ®*",
     `• Servicio: ${params.addonTitle} (${formatCurrencyARS(params.priceArs)})`,
-    `• Alumna: ${params.studentName} (${params.studentEmail})`,
     `• Código Voucher: *${params.voucherCode}*`,
   ];
   const whatsappBody = lines.join("\n");

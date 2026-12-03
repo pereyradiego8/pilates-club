@@ -1,6 +1,6 @@
 "use server";
 
-import { integrationMode, schedulerMode } from "@/lib/integration-env";
+import { canShowCatalogFixtures, integrationMode, schedulerMode } from "@/lib/integration-env";
 
 import { TZDate } from "@date-fns/tz";
 import { and, eq, gt, sql } from "drizzle-orm";
@@ -246,7 +246,7 @@ export async function toggleCouponActiveAction(id: string, isActive: boolean) {
 // 3. CANJE DE VOUCHERS SPA & APROBACIÓN DE TRANSFERENCIAS EN OPERACIÓN DIARIA
 export async function markVoucherRedeemedAction(voucherId: string) {
   try {
-    if (!isDatabaseConfigured()) {
+    if (!isDatabaseConfigured() && canShowCatalogFixtures()) {
       const demo = getDemoState();
       const v = demo.vouchers.find((item) => item.id === voucherId);
       if (!v || v.status !== "ISSUED" || v.expiresAt <= new Date()) {
