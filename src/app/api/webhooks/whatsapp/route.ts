@@ -1,3 +1,4 @@
+import { recordWhatsAppDelivery } from "@/server/services/notifications";
 import { providerSetting } from "@/lib/integration-env";
 import { createHmac, timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
@@ -57,7 +58,10 @@ const optOutMessage = z.object({
 const webhookPayload = z.object({
   entry: z.array(z.object({
     changes: z.array(z.object({
-      value: z.object({ messages: z.array(z.unknown()).optional() }).optional(),
+      value: z.object({
+        messages: z.array(z.unknown()).optional(),
+        statuses: z.array(z.object({ id: z.string().min(1), status: z.string() })).optional(),
+      }).optional(),
     })).optional(),
   })).optional(),
 });
@@ -99,6 +103,13 @@ export async function POST(request: Request) {
   try {
     for (const entry of parsed.data.entry ?? []) {
       for (const change of entry.changes ?? []) {
+        for (const receipt of change.value?.statuses ?? []) {
+          if (receipt.status === "delivered" || receipt.status === "read") {
+            await recordWhatsAppDelivery(receipt.id, "DELIVERED");
+          } else if (receipt.status === "failed") {
+            await recordWhatsAppDelivery(receipt.id, "DELIVERY_FAILED");
+          }
+        }
         for (const message of change.value?.messages ?? []) {
           const optOut = optOutMessage.safeParse(message);
           if (!optOut.success) continue;

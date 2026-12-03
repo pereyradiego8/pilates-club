@@ -1,3 +1,4 @@
+import { runEmailDeliveryChecks, runNotificationQueueJob } from "@/server/services/notifications";
 import { schedulerMode } from "@/lib/integration-env";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
 import { NextResponse } from "next/server";
@@ -44,7 +45,9 @@ async function trigger(request: Request, mode: "vercel" | "manual") {
       runUpcomingClassRemindersJob(),
       runPreBilling48hNoticeJob(),
     ]);
-    return NextResponse.json({ ok: true, scope, holds, reminders, debitNotices });
+    const queue = await runNotificationQueueJob();
+    await runEmailDeliveryChecks();
+    return NextResponse.json({ ok: true, scope, holds, reminders, debitNotices, queue });
   }
 
   const summary = await runAllDailyJobsBundle();

@@ -839,7 +839,7 @@ export async function getAdminAutomationsMonitorData() {
     db
       .select()
       .from(notificationLogs)
-      .orderBy(desc(notificationLogs.sentAt))
+      .orderBy(sql`case when ${notificationLogs.status} IN ('QUEUED', 'RETRY_PENDING') then 0 else 1 end`, desc(notificationLogs.sentAt))
       .limit(50),
   ]);
 
@@ -862,6 +862,8 @@ export async function getAdminAutomationsMonitorData() {
           n.templateKey
       ),
       status: n.status,
+      attempts: Number((n.payload as Record<string, unknown>)?.attempts ?? 0),
+      nextAttemptAt: (n.payload as { nextAttemptAt?: string } | null)?.nextAttemptAt,
       sentAtIso: n.sentAt.toISOString(),
     })),
   };
