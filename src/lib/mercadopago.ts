@@ -1,9 +1,36 @@
+import { integrationMode, providerSetting } from "./integration-env";
+import { checkoutWindowMs } from "@/lib/pack-coupon";
 import { createHmac, timingSafeEqual } from "crypto";
 import { MercadoPagoConfig, Payment, Preference } from "mercadopago";
 
 export function hasRealMercadoPagoToken(): boolean {
-  const token = process.env.MP_ACCESS_TOKEN;
-  return Boolean(token && !token.includes("...") && token.length > 20);
+  const token = providerSetting("MP", "MP_ACCESS_TOKEN");
+  return Boolean(token && !token.includes("...") && token.length > 20 &&
+    (integrationMode("MP") === "test" || token.startsWith("APP_USR-")));
+}
+
+function requireMercadoPagoToken() {
+  if (!hasRealMercadoPagoToken()) throw new Error("Mercado Pago no está configurado.");
+  return providerSetting("MP", "MP_ACCESS_TOKEN")!;
+}
+
+// El alta actual solo simula un abono. Los cobros y mandatos reales requieren dos confirmaciones.
+export function canSimulateFixedEnrollment() {
+  return integrationMode("MP") === "mock";
+}
+
+export async function getMpMandate(id: string, signal?: AbortSignal): Promise<{
+  id: string; status: string; external_reference: string;
+  next_payment_date?: string | null;
+  auto_recurring: { currency_id: string; transaction_amount: number };
+}> {
+  const response = await fetch(`https://api.mercadopago.com/preapproval/${encodeURIComponent(id)}`, {
+    headers: { Authorization: `Bearer ${requireMercadoPagoToken()}` },
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) throw new Error("No se pudo verificar el mandato en Mercado Pago.");
+  return response.json();
 }
 
 export function verifyMercadoPagoWebhookSignature(params: {
@@ -41,6 +68,7 @@ export function verifyMercadoPagoWebhookSignature(params: {
 }
 
 export async function createMpCheckoutPreference(params: {
+  createdAt: Date;
   orderId: string;
   payerEmail: string;
   items: Array<{
@@ -52,11 +80,11 @@ export async function createMpCheckoutPreference(params: {
   appUrl: string;
 }) {
   const mpClient = new MercadoPagoConfig({
-    accessToken: process.env.MP_ACCESS_TOKEN!,
+    accessToken: requireMercadoPagoToken()!,
   });
   const preference = new Preference(mpClient);
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
+  const expiresAt = new Date(params.createdAt.getTime() + checkoutWindowMs);
 
   return await preference.create({
     body: {
@@ -85,7 +113,7 @@ export async function createMpCheckoutPreference(params: {
 
 export async function fetchMpPaymentById(paymentId: string) {
   const mpClient = new MercadoPagoConfig({
-    accessToken: process.env.MP_ACCESS_TOKEN!,
+    accessToken: requireMercadoPagoToken()!,
   });
   const paymentApi = new Payment(mpClient);
   return await paymentApi.get({ id: paymentId });
@@ -107,7 +135,7 @@ export async function createMpPreapprovalMandate(params: {
   const res = await fetch("https://api.mercadopago.com/preapproval", {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`,
+      Authorization: `Bearer ${requireMercadoPagoToken()}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -135,14 +163,17 @@ export async function createMpPreapprovalMandate(params: {
 }
 
 export async function cancelMpPreapprovalMandate(preapprovalId: string): Promise<void> {
-  if (!hasRealMercadoPagoToken() || preapprovalId.startsWith("SANDBOX-")) return;
+  if (canSimulateFixedEnrollment() && preapprovalId.startsWith("SANDBOX-")) return;
+  if (!hasRealMercadoPagoToken()) throw new Error("No se pudo confirmar la baja con Mercado Pago.");
 
+  const signal = AbortSignal.timeout(5_000);
   const res = await fetch(
     `https://api.mercadopago.com/preapproval/${encodeURIComponent(preapprovalId)}`,
     {
       method: "PUT",
+      signal,
       headers: {
-        Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`,
+        Authorization: `Bearer ${requireMercadoPagoToken()}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ status: "cancelled" }),
@@ -150,8 +181,8 @@ export async function cancelMpPreapprovalMandate(preapprovalId: string): Promise
   );
 
   if (!res.ok) {
-    const errText = await res.text();
-    console.error("Advertencia al cancelar preapproval en MP:", errText);
+    const current = await getMpMandate(preapprovalId, signal);
+    if (current.status !== "cancelled") throw new Error("Mercado Pago todavía no confirmó la baja. Volvé a intentarlo.");
   }
 }
 
@@ -159,16 +190,15 @@ export async function updateMpPreapprovalCardToken(params: {
   preapprovalId: string;
   cardTokenId: string;
 }): Promise<void> {
-  if (!hasRealMercadoPagoToken() || params.preapprovalId.startsWith("SANDBOX-")) {
-    return;
-  }
+  if (canSimulateFixedEnrollment() && params.preapprovalId.startsWith("SANDBOX-")) return;
+  if (!hasRealMercadoPagoToken()) throw new Error("No se pudo actualizar el medio de pago en Mercado Pago.");
 
   const res = await fetch(
     `https://api.mercadopago.com/preapproval/${encodeURIComponent(params.preapprovalId)}`,
     {
       method: "PUT",
       headers: {
-        Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`,
+        Authorization: `Bearer ${requireMercadoPagoToken()}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ card_token_id: params.cardTokenId }),
@@ -192,7 +222,7 @@ export async function fetchMpAuthorizedPayment(id: string): Promise<{
     `https://api.mercadopago.com/authorized_payments/${encodeURIComponent(id)}`,
     {
       headers: {
-        Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`,
+        Authorization: `Bearer ${requireMercadoPagoToken()}`,
       },
     }
   );

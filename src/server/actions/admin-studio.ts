@@ -1,21 +1,20 @@
 "use server";
 
 import { TZDate } from "@date-fns/tz";
-import { addDays, format } from "date-fns";
-import { and, eq, gte, lte } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { db } from "@/db";
 import {
-  classSessions,
   coaches,
   disciplines,
   events,
   packPlans,
-  scheduleExceptions,
+  orderItems,
   weeklySchedules,
 } from "@/db/schema";
-import { AR_TIMEZONE, toArgentinaTime } from "@/lib/timezone";
+import { AR_TIMEZONE } from "@/lib/timezone";
+import { closeStudioDay, generateClassSessionsTx, generateUpcomingClassSessions, reopenScheduleException } from "@/server/services/class-schedule";
 import { requireAdminOrStaff } from "./admin-guard";
 
 function slugify(value: string): string {
@@ -47,7 +46,7 @@ export async function saveDisciplineAction(rawInput: unknown) {
     const slug = slugify(data.name);
 
     if (data.id) {
-      await db
+      const [updated] = await db
         .update(disciplines)
         .set({
           name: data.name,
@@ -59,7 +58,9 @@ export async function saveDisciplineAction(rawInput: unknown) {
           coverImageUrl: data.coverImageUrl || null,
           sortOrder: data.sortOrder,
         })
-        .where(eq(disciplines.id, data.id));
+        .where(eq(disciplines.id, data.id))
+        .returning({ id: disciplines.id });
+      if (!updated) throw new Error("La disciplina ya no existe.");
     } else {
       await db.insert(disciplines).values({
         slug: `${slug}-${Date.now().toString(36).slice(-4)}`,
@@ -102,8 +103,12 @@ export async function toggleDisciplineActiveAction(id: string, isActive: boolean
 const coachSchema = z.object({
   id: z.string().uuid().optional(),
   name: z.string().trim().min(2, "Ingresá el nombre de la Coach."),
-  bio: z.string().trim().min(15, "Ingresá la bio de la Coach."),
-  photoUrl: z.string().url("Ingresá una URL de foto válida."),
+  bio: z.string().trim().default(""),
+  photoUrl: z.string().trim().refine(
+    (value) => /^\/(?![\/\\])[^\\]*$/.test(value) ||
+      (/^https?:\/\//.test(value) && z.string().url().safeParse(value).success),
+    "Ingresá una URL de foto válida.",
+  ),
   specialtiesCsv: z.string().trim().default(""),
   instagramHandle: z.string().trim().optional(),
   sortOrder: z.coerce.number().int().default(0),
@@ -119,7 +124,7 @@ export async function saveCoachAction(rawInput: unknown) {
       .filter(Boolean);
 
     if (data.id) {
-      await db
+      const [updated] = await db
         .update(coaches)
         .set({
           name: data.name,
@@ -129,7 +134,9 @@ export async function saveCoachAction(rawInput: unknown) {
           instagramHandle: data.instagramHandle || null,
           sortOrder: data.sortOrder,
         })
-        .where(eq(coaches.id, data.id));
+        .where(eq(coaches.id, data.id))
+        .returning({ id: coaches.id });
+      if (!updated) throw new Error("La Coach ya no existe.");
     } else {
       await db.insert(coaches).values({
         slug: `${slugify(data.name)}-${Date.now().toString(36).slice(-4)}`,
@@ -182,17 +189,20 @@ export async function createWeeklyScheduleAction(rawInput: unknown) {
     await requireAdminOrStaff();
     const data = weeklyScheduleSchema.parse(rawInput);
 
-    await db.insert(weeklySchedules).values({
-      dayOfWeek: data.dayOfWeek,
-      startTime: `${data.startTime}:00`,
-      durationMinutes: data.durationMinutes,
-      disciplineId: data.disciplineId,
-      coachId: data.coachId,
-      capacity: data.capacity,
-      allowsFixedSlot: data.allowsFixedSlot,
-      isActive: true,
+    await db.transaction(async (tx) => {
+      await tx.insert(weeklySchedules).values({
+        dayOfWeek: data.dayOfWeek,
+        startTime: `${data.startTime}:00`,
+        durationMinutes: data.durationMinutes,
+        disciplineId: data.disciplineId,
+        coachId: data.coachId,
+        capacity: data.capacity,
+        allowsFixedSlot: data.allowsFixedSlot,
+        isActive: true,
+      });
+      await generateClassSessionsTx(tx);
     });
-
+    revalidatePath("/reservar");
     revalidatePath("/admin/estudio");
     return { ok: true as const };
   } catch (err) {
@@ -224,15 +234,11 @@ export async function createHolidayBlockAction(rawInput: unknown) {
     await requireAdminOrStaff();
     const data = exceptionSchema.parse(rawInput);
 
-    await db.insert(scheduleExceptions).values({
-      exceptionDate: data.exceptionDate,
-      weeklyScheduleId: null, // Cierra toda la jornada
-      isCancelled: true,
-      reason: data.reason,
-    });
-
+    const { occupiedSessions } = await closeStudioDay(data.exceptionDate, data.reason);
+    revalidatePath("/reservar");
     revalidatePath("/admin/estudio");
-    return { ok: true as const };
+    revalidatePath("/admin/operacion");
+    return { ok: true as const, occupiedSessions };
   } catch (err) {
     return {
       ok: false as const,
@@ -244,7 +250,8 @@ export async function createHolidayBlockAction(rawInput: unknown) {
 export async function deleteScheduleExceptionAction(id: string) {
   try {
     await requireAdminOrStaff();
-    await db.delete(scheduleExceptions).where(eq(scheduleExceptions.id, id));
+    await reopenScheduleException(id);
+    revalidatePath("/reservar");
     revalidatePath("/admin/estudio");
     return { ok: true as const };
   } catch (err) {
@@ -260,104 +267,13 @@ export async function generateUpcomingClassSessionsAction(daysAhead = 42) {
   try {
     await requireAdminOrStaff();
 
-    const activeSchedules = await db
-      .select()
-      .from(weeklySchedules)
-      .where(eq(weeklySchedules.isActive, true));
-
-    if (activeSchedules.length === 0) {
-      return {
-        ok: false as const,
-        error: "Primero cargá al menos un turno en la grilla horaria semanal.",
-      };
-    }
-
-    const nowAR = toArgentinaTime(new Date());
-    const startWindowUtc = new Date();
-    const endWindowAR = addDays(nowAR, daysAhead);
-
-    const [existingSessions, exceptions] = await Promise.all([
-      db
-        .select({
-          weeklyScheduleId: classSessions.weeklyScheduleId,
-          startsAt: classSessions.startsAt,
-        })
-        .from(classSessions)
-        .where(
-          and(
-            gte(classSessions.startsAt, startWindowUtc),
-            lte(classSessions.startsAt, new Date(endWindowAR.getTime()))
-          )
-        ),
-      db
-        .select()
-        .from(scheduleExceptions)
-        .where(gte(scheduleExceptions.exceptionDate, format(nowAR, "yyyy-MM-dd"))),
-    ]);
-
-    const existingKeys = new Set(
-      existingSessions.map((s) => `${s.weeklyScheduleId ?? "manual"}_${s.startsAt.toISOString()}`)
-    );
-
-    const fullDayCancelledSet = new Set(
-      exceptions
-        .filter((ex) => ex.isCancelled && !ex.weeklyScheduleId)
-        .map((ex) => ex.exceptionDate)
-    );
-
-    const toInsert: Array<typeof classSessions.$inferInsert> = [];
-
-    for (let offset = 0; offset <= daysAhead; offset++) {
-      const targetDayAR = addDays(nowAR, offset);
-      const dateStr = format(targetDayAR, "yyyy-MM-dd");
-      if (fullDayCancelledSet.has(dateStr)) continue;
-
-      const dayOfWeek = targetDayAR.getDay();
-      const matchingSlots = activeSchedules.filter((s) => s.dayOfWeek === dayOfWeek);
-
-      for (const slot of matchingSlots) {
-        const [hourStr, minuteStr] = slot.startTime.split(":");
-        const startsAtAR = new TZDate(
-          targetDayAR.getFullYear(),
-          targetDayAR.getMonth(),
-          targetDayAR.getDate(),
-          Number(hourStr),
-          Number(minuteStr),
-          0,
-          0,
-          AR_TIMEZONE
-        );
-
-        const startsAtUtc = new Date(startsAtAR.getTime());
-        if (startsAtUtc <= startWindowUtc) continue;
-
-        const key = `${slot.id}_${startsAtUtc.toISOString()}`;
-        if (existingKeys.has(key)) continue;
-
-        const endsAtUtc = new Date(startsAtUtc.getTime() + slot.durationMinutes * 60 * 1000);
-
-        toInsert.push({
-          weeklyScheduleId: slot.id,
-          disciplineId: slot.disciplineId,
-          coachId: slot.coachId,
-          startsAt: startsAtUtc,
-          endsAt: endsAtUtc,
-          capacityTotal: slot.capacity,
-          seatsOccupied: 0,
-          status: "SCHEDULED",
-        });
-      }
-    }
-
-    if (toInsert.length > 0) {
-      await db.insert(classSessions).values(toInsert);
-    }
+    const { createdCount } = await generateUpcomingClassSessions(daysAhead);
 
     revalidatePath("/reservar");
     revalidatePath("/admin");
     revalidatePath("/admin/estudio");
 
-    return { ok: true as const, createdCount: toInsert.length };
+    return { ok: true as const, createdCount };
   } catch (err) {
     return {
       ok: false as const,
@@ -399,7 +315,16 @@ export async function savePackPlanAction(rawInput: unknown) {
     };
 
     if (data.id) {
-      await db.update(packPlans).set(payload).where(eq(packPlans.id, data.id));
+      await db.transaction(async (tx) => {
+        const [previous] = await tx.select().from(packPlans).where(eq(packPlans.id, data.id!)).for("update");
+        if (!previous) throw new Error("El pack ya no existe.");
+        const snapshot = { sessionsCount: previous.sessionsCount, validityDays: previous.validityDays, activationTrigger: previous.activationTrigger };
+        await tx.update(orderItems).set({ metadata: sql`${orderItems.metadata} || ${JSON.stringify(snapshot)}::jsonb` })
+          .where(and(eq(orderItems.referenceId, previous.id), sql`${orderItems.itemType} IN ('PACK_PLAN', 'SINGLE_CLASS')`,
+            sql`NOT (${orderItems.metadata} ? 'sessionsCount')`));
+        await tx.update(packPlans).set({ ...payload, badgeText: data.badgeText === undefined ? previous.badgeText : payload.badgeText })
+          .where(eq(packPlans.id, previous.id));
+      });
     } else {
       await db.insert(packPlans).values({ ...payload, isActive: true });
     }
@@ -434,12 +359,13 @@ const eventSchema = z.object({
   eventType: z.enum(["WORKSHOP", "OPEN_CLASS", "INSTRUCTOR_COURSE", "SPECIAL"]),
   description: z.string().trim().min(10),
   coachId: z.string().uuid().optional().or(z.literal("")),
-  dateAR: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  startTimeAR: z.string().regex(/^\d{2}:\d{2}$/),
+  dateAR: z.string().date(),
+  startTimeAR: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
   durationMinutes: z.coerce.number().int().min(30).max(600).default(90),
   priceArs: z.coerce.number().int().min(0),
   capacityTotal: z.coerce.number().int().min(1).max(100),
-  seatsSold: z.coerce.number().int().min(0).default(0),
+  seatsSold: z.coerce.number().int().min(0).optional(),
+  expectedSeatsSold: z.number().int().min(0).optional(),
   coverImageUrl: z.string().trim().optional(),
 });
 
@@ -455,12 +381,12 @@ export async function saveEventAction(rawInput: unknown) {
     const startsAtUtc = new Date(startsAtAR.getTime());
     const endsAtUtc = new Date(startsAtUtc.getTime() + data.durationMinutes * 60 * 1000);
 
-    if (data.seatsSold > data.capacityTotal) {
+    if ((data.seatsSold ?? 0) > data.capacityTotal) {
       return { ok: false as const, error: "Los cupos vendidos no pueden superar el cupo total." };
     }
 
     if (data.id) {
-      await db
+      const [updated] = await db
         .update(events)
         .set({
           title: data.title,
@@ -474,7 +400,14 @@ export async function saveEventAction(rawInput: unknown) {
           seatsSold: data.seatsSold,
           coverImageUrl: data.coverImageUrl || null,
         })
-        .where(eq(events.id, data.id));
+        .where(and(
+          eq(events.id, data.id),
+          data.seatsSold === undefined
+            ? lte(events.seatsSold, data.capacityTotal)
+            : eq(events.seatsSold, data.expectedSeatsSold ?? -1),
+        ))
+        .returning({ id: events.id });
+      if (!updated) throw new Error("El evento cambió o el cupo es menor a las plazas ya vendidas. Volvé a abrir la edición y revisá las inscripciones.");
     } else {
       await db.insert(events).values({
         slug: `${slugify(data.title)}-${Date.now().toString(36).slice(-4)}`,

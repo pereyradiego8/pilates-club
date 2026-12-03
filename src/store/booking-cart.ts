@@ -21,6 +21,7 @@ interface BookingCartState {
     action: "ADDED" | "REMOVED" | "OVERLAP_ERROR";
     conflictWith?: string;
   };
+  replaceClasses: (items: CartClassItem[]) => void;
   removeClass: (classSessionId: string) => void;
   clearClasses: () => void;
   setSelectedPackId: (packId: string | null) => void;
@@ -73,6 +74,8 @@ export const useBookingCartStore = create<BookingCartState>()(
         set({ items: nextItems });
         return { action: "ADDED" };
       },
+
+      replaceClasses: (items) => set({ items }),
 
       removeClass: (classSessionId) =>
         set({

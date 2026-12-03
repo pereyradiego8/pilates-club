@@ -1,3 +1,8 @@
+import { transferReceiptPath } from "@/lib/transfer-receipt";
+import { readCheckoutPayload, validateTransferReceipt } from "@/server/services/transfer-receipt";
+import { canShowCatalogFixtures, integrationMode, isStaging, providerSetting } from "@/lib/integration-env";
+import { releaseExpiredCheckoutHolds } from "@/server/services/checkout-holds";
+import { assertCouponCapacity, couponUsage } from "@/server/services/coupon-usage";
 import { NextResponse } from "next/server";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -12,25 +17,23 @@ import {
   fixedSubscriptions,
   orderItems,
   orders,
+  transferReceipts,
   packPlans,
   users,
   weeklySchedules,
 } from "@/db/schema";
+import { packDiscountArs } from "@/lib/pack-coupon";
 import { FALLBACK_PACK_PLANS } from "@/lib/fallback-data";
 import {
   createMpCheckoutPreference,
-  createMpPreapprovalMandate,
+  canSimulateFixedEnrollment,
   hasRealMercadoPagoToken,
 } from "@/lib/mercadopago";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
-import {
-  computeNextFixedSubscriptionWindow,
-  computePackExpirationUtc,
-  toArgentinaTime,
-} from "@/lib/timezone";
+import { getSessionUser } from "@/lib/supabase/server";
+import { toArgentinaTime } from "@/lib/timezone";
+import { TermsVersionChangedError } from "@/server/services/terms-version-error";
 import { recordLegalTermsAcceptance } from "@/server/actions/terms";
 import {
-  demoCreateBankTransferOrder,
   demoSimulateOrderApproval,
   getDemoState,
 } from "@/server/demo/local-demo-store";
@@ -53,14 +56,27 @@ const createCheckoutSchema = z.object({
   fixedSlotIds: z.array(z.string()).default([]),
   couponCode: z.string().trim().optional(),
   paymentMethod: z.enum(["MERCADOPAGO", "BANK_TRANSFER"]).default("MERCADOPAGO"),
-  transferReference: z.string().trim().optional(),
+  expectedTotalArs: z.number().int().nonnegative().optional(),
   acceptedTermsVersion: z.number().int().positive(),
+  acceptedBookingTermsVersion: z.number().int().positive().optional(),
+}).refine((input) => (!input.cartSessionIds.length && !input.fixedSlotIds.length) ||
+  input.acceptedBookingTermsVersion === input.acceptedTermsVersion, {
+  message: "Aceptá también los términos de la reserva antes de continuar.",
+  path: ["acceptedBookingTermsVersion"],
 });
+
+class QuoteChangedError extends Error {
+  constructor() { super("El total cambió. Revisá el importe actualizado antes de confirmar."); }
+}
+
+function verifyQuotedTotal(expected: number | undefined, current: number) {
+  if (expected !== undefined && current !== expected) throw new QuoteChangedError();
+}
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const parsed = createCheckoutSchema.parse(body);
+    const { checkout, file } = await readCheckoutPayload(request);
+    const parsed = createCheckoutSchema.parse(checkout);
     const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
 
     if (
@@ -75,7 +91,21 @@ export async function POST(request: Request) {
       );
     }
 
-    if (process.env.NODE_ENV === "production" && !isDatabaseConfigured()) {
+    if (parsed.fixedSlotIds.length && !canSimulateFixedEnrollment()) {
+      return NextResponse.json({ error: "Las nuevas adhesiones a horario fijo todavía no están habilitadas." }, { status: 409 });
+    }
+
+    const paymentMode = integrationMode("MP");
+    const testPayer = process.env.PILATES_TEST_MP_PAYER_EMAIL;
+    if (parsed.paymentMethod === "MERCADOPAGO" && paymentMode !== "mock" && (
+      !hasRealMercadoPagoToken() || !providerSetting("MP", "MP_WEBHOOK_SECRET") ||
+      !process.env.NEXT_PUBLIC_APP_URL?.startsWith("https://") ||
+      (paymentMode === "test" && !testPayer)
+    )) {
+      return NextResponse.json({ error: "Mercado Pago no está configurado para recibir pagos." }, { status: 503 });
+    }
+
+    if ((!canShowCatalogFixtures() || isStaging()) && !isDatabaseConfigured()) {
       return NextResponse.json(
         { error: "El checkout productivo no está disponible: falta configurar la base de datos." },
         { status: 503 }
@@ -88,6 +118,9 @@ export async function POST(request: Request) {
     if (!isDatabaseConfigured()) {
       const demo = getDemoState();
       const plan = FALLBACK_PACK_PLANS.find((p) => p.id === parsed.packPlanId);
+      if (parsed.acceptedTermsVersion !== 1) {
+        return NextResponse.json({ error: "Revisá la versión vigente de los términos de la demo." }, { status: 400 });
+      }
       if (!plan) {
         return NextResponse.json({ error: "Pack no encontrado." }, { status: 404 });
       }
@@ -98,12 +131,8 @@ export async function POST(request: Request) {
         const foundCoupon = demo.coupons.find(
           (c) => c.code === clean && c.isActive
         );
-        if (foundCoupon && plan.priceArs >= foundCoupon.minOrderArs) {
-          discountArs =
-            foundCoupon.discountType === "PERCENTAGE"
-              ? Math.round((plan.priceArs * foundCoupon.discountValue) / 100)
-              : Math.min(plan.priceArs, foundCoupon.discountValue);
-        }
+        if (!foundCoupon) throw new Error("El código promocional no es válido.");
+        discountArs = packDiscountArs(foundCoupon, plan.priceArs);
       }
 
       let addonsTotal = 0;
@@ -114,24 +143,10 @@ export async function POST(request: Request) {
 
       const finalTotalArs =
         Math.max(0, plan.priceArs - discountArs) + addonsTotal;
+      verifyQuotedTotal(parsed.expectedTotalArs, finalTotalArs);
 
       if (parsed.paymentMethod === "BANK_TRANSFER") {
-        if (!plan.allowBankTransfer) {
-          return NextResponse.json(
-            { error: "Este pack no tiene habilitado el pago por transferencia." },
-            { status: 400 }
-          );
-        }
-        demoCreateBankTransferOrder({
-          packPlanId: plan.id,
-          transferReference: parsed.transferReference || "Comprobante enviado",
-          totalArs: finalTotalArs,
-          termsVersion: parsed.acceptedTermsVersion,
-        });
-        return NextResponse.json({
-          checkoutUrl: `${appUrl}/mi-cuenta?pago=revision`,
-          mode: "BANK_TRANSFER_UNDER_REVIEW",
-        });
+        return NextResponse.json({ error: "La transferencia requiere almacenamiento privado habilitado." }, { status: 503 });
       }
 
       const simUrl = new URL("/checkout/simulador", appUrl);
@@ -140,6 +155,7 @@ export async function POST(request: Request) {
       simUrl.searchParams.set("totalArs", String(finalTotalArs));
       simUrl.searchParams.set("discountArs", String(discountArs));
       simUrl.searchParams.set("termsVersion", String(parsed.acceptedTermsVersion));
+      if (parsed.acceptedBookingTermsVersion) simUrl.searchParams.set("bookingTerms", String(parsed.acceptedBookingTermsVersion));
       if (parsed.cartSessionIds.length > 0) {
         simUrl.searchParams.set("cart", parsed.cartSessionIds.join(","));
       }
@@ -162,22 +178,7 @@ export async function POST(request: Request) {
     // =========================================================================
     // MODO PRODUCTIVO POSTGRESQL TRANSACCIONAL
     // =========================================================================
-    if (
-      process.env.NODE_ENV === "production" &&
-      parsed.paymentMethod === "MERCADOPAGO" &&
-      (!hasRealMercadoPagoToken() ||
-        !(process.env.MP_ACCESS_TOKEN ?? "").startsWith("APP_USR-"))
-    ) {
-      return NextResponse.json(
-        { error: "Mercado Pago no está configurado para recibir pagos. Contactá al estudio." },
-        { status: 503 }
-      );
-    }
-
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
 
     if (!user) {
       return NextResponse.json(
@@ -186,10 +187,11 @@ export async function POST(request: Request) {
       );
     }
 
+    const receipt = parsed.paymentMethod === "BANK_TRANSFER" ? await validateTransferReceipt(file) : null;
     const isFixedSubscriptionInit = parsed.fixedSlotIds.length > 0;
 
     const checkoutTx = await db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT public.release_expired_booking_holds()`);
+      await releaseExpiredCheckoutHolds(tx);
 
       // Serializa checkouts y reservas simultáneas de la misma alumna.
       await tx
@@ -312,35 +314,11 @@ export async function POST(request: Request) {
           .for("update");
 
         if (!coupon) throw new Error("El código promocional no es válido.");
-        const nowForCoupon = new Date();
-        if (coupon.validFrom > nowForCoupon) {
-          throw new Error("El código promocional todavía no está vigente.");
-        }
-        if (coupon.validUntil && coupon.validUntil < nowForCoupon) {
-          throw new Error("El código promocional ya venció.");
-        }
-        if (!["PACKS", "ALL"].includes(coupon.appliesTo)) {
-          throw new Error("Este cupón no se puede aplicar a la compra seleccionada.");
-        }
-        if (coupon.maxUsesTotal && coupon.usesCount >= coupon.maxUsesTotal) {
-          throw new Error("El código promocional agotó sus usos.");
-        }
-        if (plan.priceArs < coupon.minOrderArs) {
-          throw new Error(
-            `El cupón requiere un mínimo de $${coupon.minOrderArs.toLocaleString("es-AR")}.`
-          );
-        }
-
-        discountArs =
-          coupon.discountType === "PERCENTAGE"
-            ? Math.round((plan.priceArs * coupon.discountValue) / 100)
-            : Math.min(plan.priceArs, coupon.discountValue);
+        const now = new Date();
+        const usage = await couponUsage(tx, coupon.id, now, user.id);
+        assertCouponCapacity(coupon, usage);
+        discountArs = packDiscountArs({ ...coupon, usesCount: usage.total }, plan.priceArs, now);
         couponId = coupon.id;
-
-        await tx
-          .update(discountCoupons)
-          .set({ usesCount: sql`${discountCoupons.usesCount} + 1` })
-          .where(eq(discountCoupons.id, coupon.id));
       }
 
       // Extras / Upsells seleccionados en el Checkout (estilo PedidosYa)
@@ -385,6 +363,7 @@ export async function POST(request: Request) {
       const subtotalArs = plan.priceArs;
       const netPackArs = Math.max(0, subtotalArs - discountArs);
       const totalArs = netPackArs + addonsTotalArs;
+      verifyQuotedTotal(parsed.expectedTotalArs, totalArs);
       const orderId = crypto.randomUUID();
 
       const legalMeta = await recordLegalTermsAcceptance(tx, {
@@ -401,6 +380,8 @@ export async function POST(request: Request) {
         .insert(orders)
         .values({
           id: orderId,
+          mpPreferenceId: paymentMode === "mock" && parsed.paymentMethod === "MERCADOPAGO" ? `MOCK-${orderId}` : null,
+          createdAt: new Date(),
           userId: user.id,
           subtotalArs,
           discountArs,
@@ -409,20 +390,28 @@ export async function POST(request: Request) {
           couponId,
           paymentMethod: parsed.paymentMethod,
           paymentStatus: initialPaymentStatus,
-          transferReceiptUrl: parsed.transferReference || null,
+          transferReceiptUrl: receipt ? transferReceiptPath(orderId) : null,
           termsVersionId: legalMeta.termsVersionId,
           termsVersion: legalMeta.termsVersion,
           termsAcceptedAt: legalMeta.termsAcceptedAt,
         })
         .returning();
 
-      let createdSubscriptionId: string | null = null;
+      if (receipt) {
+        await tx.insert(transferReceipts).values({ orderId, ...receipt });
+      }
 
       if (isFixedSubscriptionInit) {
         const nowAR = toArgentinaTime(new Date());
+        const subId = crypto.randomUUID();
+        const bookingConsent = await recordLegalTermsAcceptance(tx, {
+          userId: user.id, acceptedTermsVersionNumber: parsed.acceptedBookingTermsVersion!,
+          contextType: "BOOKING_CONFIRM", referenceId: subId,
+        });
         const [sub] = await tx
           .insert(fixedSubscriptions)
           .values({
+            id: subId,
             userId: user.id,
             packPlanId: plan.id,
             mpPayerEmail: user.email ?? "",
@@ -430,13 +419,11 @@ export async function POST(request: Request) {
             recurringAmountArs: plan.priceArs,
             billingLeadDays: 10,
             anchorDayOfMonth: nowAR.getDate(),
-            termsVersionId: legalMeta.termsVersionId,
-            termsVersion: legalMeta.termsVersion,
-            termsAcceptedAt: legalMeta.termsAcceptedAt,
+            termsVersionId: bookingConsent.termsVersionId,
+            termsVersion: bookingConsent.termsVersion,
+            termsAcceptedAt: bookingConsent.termsAcceptedAt,
           })
           .returning();
-
-        createdSubscriptionId = sub.id;
 
         await tx.insert(fixedSubscriptionSlots).values(
           parsed.fixedSlotIds.map((slotId) => ({
@@ -459,6 +446,9 @@ export async function POST(request: Request) {
         await tx.insert(orderItems).values({
           orderId: createdOrder.id,
           itemType: plan.isSingleClass ? "SINGLE_CLASS" : "PACK_PLAN",
+          metadata: {
+            sessionsCount: plan.sessionsCount, validityDays: plan.validityDays, activationTrigger: plan.activationTrigger,
+          },
           referenceId: plan.id,
           titleSnapshot: plan.name,
           unitPriceArs: netPackArs,
@@ -471,6 +461,10 @@ export async function POST(request: Request) {
         await tx.insert(orderItems).values({
           orderId: createdOrder.id,
           itemType: "CHECKOUT_ADDON",
+          metadata: {
+            conditionsText: va.addon.conditionsText, partnerName: va.addon.partnerName,
+            voucherValidityDays: va.addon.voucherValidityDays,
+          },
           referenceId: va.addon.id,
           titleSnapshot: va.addon.title,
           unitPriceArs: va.addon.priceArs,
@@ -570,14 +564,21 @@ export async function POST(request: Request) {
         const holdExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
         const batchId = crypto.randomUUID();
 
+        const bookingConsent = await recordLegalTermsAcceptance(tx, {
+          userId: user.id,
+          acceptedTermsVersionNumber: parsed.acceptedBookingTermsVersion!,
+          contextType: "BOOKING_CONFIRM",
+          referenceId: batchId,
+        });
+
         await tx.insert(bookingBatches).values({
           id: batchId,
           userId: user.id,
           orderId: createdOrder.id,
           totalClasses: lockedSessions.length,
-          termsVersionId: legalMeta.termsVersionId,
-          termsVersion: legalMeta.termsVersion,
-          termsAcceptedAt: legalMeta.termsAcceptedAt,
+          termsVersionId: bookingConsent.termsVersionId,
+          termsVersion: bookingConsent.termsVersion,
+          termsAcceptedAt: bookingConsent.termsAcceptedAt,
         });
 
         for (const sess of lockedSessions) {
@@ -587,8 +588,8 @@ export async function POST(request: Request) {
             classSessionId: sess.id,
             status: "PENDING_PAYMENT_HOLD",
             holdExpiresAt,
-            termsVersion: legalMeta.termsVersion,
-            termsAcceptedAt: legalMeta.termsAcceptedAt,
+            termsVersion: bookingConsent.termsVersion,
+            termsAcceptedAt: bookingConsent.termsAcceptedAt,
           });
 
           await tx
@@ -606,47 +607,17 @@ export async function POST(request: Request) {
         plan,
         netPackArs,
         verifiedAddons,
-        createdSubscriptionId,
       };
     });
 
     if (parsed.paymentMethod === "BANK_TRANSFER") {
       return NextResponse.json({
-        checkoutUrl: `${appUrl}/mi-cuenta?pago=revision`,
+        checkoutUrl: "/mi-cuenta?pago=revision",
         mode: "BANK_TRANSFER_UNDER_REVIEW",
       });
     }
 
     if (hasRealMercadoPagoToken()) {
-      // Si es Horario Fijo sin extras/carrito puntual, podemos enviar directo al mandato Preapproval,
-      // o cobrar Ciclo 1 + crear mandato programado a -10 días.
-      if (
-        checkoutTx.createdSubscriptionId &&
-        checkoutTx.verifiedAddons.length === 0
-      ) {
-        const cycle1End = computePackExpirationUtc(new Date(), 30);
-        const nowAR = toArgentinaTime(new Date());
-        const nextWin = computeNextFixedSubscriptionWindow({
-          currentPeriodEndUtc: cycle1End,
-          anchorDayOfMonth: nowAR.getDate(),
-          billingLeadDays: 10,
-        });
-
-        const mandate = await createMpPreapprovalMandate({
-          subscriptionId: checkoutTx.createdSubscriptionId,
-          payerEmail: user.email ?? "",
-          reason: `Pilates Club ® · Horario Fijo (${checkoutTx.plan.name})`,
-          recurringAmountArs: checkoutTx.plan.priceArs,
-          nextBillingDateUtc: nextWin.scheduledBillingAtUtc,
-          appUrl,
-        });
-
-        await db
-          .update(fixedSubscriptions)
-          .set({ mpPreapprovalId: mandate.id })
-          .where(eq(fixedSubscriptions.id, checkoutTx.createdSubscriptionId));
-      }
-
       const mpItems = [
         {
           id: checkoutTx.plan.id,
@@ -664,7 +635,8 @@ export async function POST(request: Request) {
 
       const prefResponse = await createMpCheckoutPreference({
         orderId: checkoutTx.order.id,
-        payerEmail: user.email ?? "",
+        createdAt: checkoutTx.order.createdAt,
+        payerEmail: paymentMode === "test" ? testPayer! : (user.email ?? ""),
         items: mpItems,
         appUrl,
       });
@@ -675,8 +647,8 @@ export async function POST(request: Request) {
         .where(eq(orders.id, checkoutTx.order.id));
 
       return NextResponse.json({
-        checkoutUrl: prefResponse.init_point,
-        mode: "MERCADOPAGO_LIVE",
+        checkoutUrl: paymentMode === "test" ? (prefResponse.sandbox_init_point ?? prefResponse.init_point) : prefResponse.init_point,
+        mode: paymentMode === "test" ? "MERCADOPAGO_TEST" : "MERCADOPAGO_LIVE",
       });
     }
 
@@ -686,10 +658,16 @@ export async function POST(request: Request) {
     simUrl.searchParams.set("totalArs", String(checkoutTx.order.totalArs));
 
     return NextResponse.json({
-      checkoutUrl: simUrl.toString(),
+      checkoutUrl: simUrl.pathname + simUrl.search,
       mode: "DB_SANDBOX",
     });
   } catch (err) {
+    if (err instanceof TermsVersionChangedError) {
+      return NextResponse.json({ error: err.message, code: "TERMS_CHANGED" }, { status: 409 });
+    }
+    if (err instanceof QuoteChangedError) {
+      return NextResponse.json({ error: err.message, code: "QUOTE_CHANGED" }, { status: 409 });
+    }
     return NextResponse.json(
       {
         error:
@@ -703,7 +681,7 @@ export async function POST(request: Request) {
 }
 
 export async function PUT(request: Request) {
-  if (process.env.NODE_ENV === "production") {
+  if (integrationMode("MP") !== "mock" || (!isDatabaseConfigured() && (isStaging() || !canShowCatalogFixtures()))) {
     return NextResponse.json(
       { error: "Simulador deshabilitado en producción." },
       { status: 403 }
@@ -714,12 +692,16 @@ export async function PUT(request: Request) {
 
   if (!isDatabaseConfigured()) {
     const demo = getDemoState();
+    if (body.termsVersion !== 1 || ((body.cartSessionIds?.length || body.fixedSlotIds?.length) && body.bookingTermsVersion !== 1)) {
+      return NextResponse.json({ error: "Volvé a aceptar los términos vigentes." }, { status: 400 });
+    }
     const res = demoSimulateOrderApproval({
       packPlanId: body.packPlanId,
       cartSessionIds: body.cartSessionIds ?? [],
       addonsSelected: body.addonsSelected ?? [],
       discountArs: Number(body.discountArs ?? 0),
-      termsVersion: Number(body.termsVersion ?? 1),
+      termsVersion: body.termsVersion,
+      bookingTermsVersion: body.bookingTermsVersion,
       fixedSlotIds: body.fixedSlotIds ?? [],
     });
     if (!res.ok) {
@@ -762,8 +744,6 @@ export async function PUT(request: Request) {
           partnerName: v.partnerName,
           partnerEmail: "pilatesclubb@gmail.com",
           partnerWhatsapp: "+5491141811763",
-          studentName: demo.profile.fullName,
-          studentEmail: demo.profile.email,
         });
       }
     }
@@ -771,12 +751,23 @@ export async function PUT(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
+  const user = await getSessionUser();
+  const orderId = z.string().uuid().safeParse(body.orderId);
+  if (!user || !orderId.success) {
+    return NextResponse.json({ error: "Orden simulada no disponible." }, { status: 403 });
+  }
+  const [order] = await db.select({ id: orders.id }).from(orders)
+    .where(and(eq(orders.id, orderId.data), eq(orders.userId, user.id),
+      eq(orders.paymentMethod, "MERCADOPAGO"), eq(orders.mpPreferenceId, `MOCK-${orderId.data}`))).limit(1);
+  if (!order) return NextResponse.json({ error: "Orden simulada no disponible." }, { status: 403 });
+
   const { fulfillApprovedOrderTransaction } = await import(
     "@/server/services/booking-engine"
   );
   await fulfillApprovedOrderTransaction({
-    orderId: body.orderId,
-    mpPaymentId: `SANDBOX-${Date.now()}`,
+    orderId: order.id,
+    mpPaymentId: `SANDBOX-${order.id}`,
+    simulateFixedEnrollment: true,
   });
 
   return NextResponse.json({ ok: true });

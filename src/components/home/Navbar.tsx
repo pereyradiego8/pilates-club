@@ -5,13 +5,10 @@ import Link from "next/link";
 import { Menu, X } from "lucide-react";
 
 const NAV_LINKS = [
-  { href: "#estudio", label: "El estudio" },
   { href: "#disciplinas", label: "Disciplinas" },
   { href: "#coaches", label: "Coaches" },
   { href: "#packs", label: "Packs" },
-  { href: "#eventos", label: "Eventos" },
   { href: "#info-importante", label: "Normas" },
-  { href: "#faq", label: "FAQ" },
 ];
 
 export function Navbar({ brandName = "Pilates Club ®" }: { brandName?: string }) {
@@ -41,13 +38,13 @@ export function Navbar({ brandName = "Pilates Club ®" }: { brandName?: string }
 
         <div className="hidden sm:flex items-center gap-2.5">
           <Link
-            href="/ingresar"
+            href="/mi-cuenta"
             className="text-sm font-medium text-ink-muted hover:text-ink px-3 py-2 transition-colors"
           >
             Ingresá
           </Link>
           <a href="#packs" className="btn-secondary !min-h-[40px] !px-4 !py-2 text-xs sm:text-sm">
-            Comprar pack
+            Ver precios
           </a>
           <Link href="/reservar" className="btn-primary !min-h-[40px] !px-5 !py-2 text-xs sm:text-sm">
             Reservar
@@ -93,10 +90,10 @@ export function Navbar({ brandName = "Pilates Club ®" }: { brandName?: string }
               onClick={() => setMobileOpen(false)}
               className="btn-secondary w-full text-center"
             >
-              Comprar pack
+              Ver precios
             </a>
             <Link
-              href="/ingresar"
+              href="/mi-cuenta"
               onClick={() => setMobileOpen(false)}
               className="btn-primary w-full text-center"
             >

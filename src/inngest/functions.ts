@@ -1,6 +1,8 @@
+import { runEmailDeliveryChecks, runNotificationQueueJob } from "@/server/services/notifications";
 import { inngest } from "./client";
 import {
   runExpireUserPacksJob,
+  runGenerateClassSessionsJob,
   runPackExpiryRemindersJob,
   runPreBilling48hNoticeJob,
   runReleaseCheckoutHoldsJob,
@@ -23,6 +25,7 @@ export const expirePacksCronFn = inngest.createFunction(
   { id: "cron-expire-user-packs" },
   { cron: "TZ=America/Argentina/Buenos_Aires 5 0 * * *" },
   async ({ step }) => {
+    await step.run("generate-upcoming-classes", runGenerateClassSessionsJob);
     return await step.run("expire-packs", async () => {
       return await runExpireUserPacksJob();
     });
@@ -58,9 +61,10 @@ export const upcomingClassesCronFn = inngest.createFunction(
   { cron: "TZ=America/Argentina/Buenos_Aires */30 * * * *" },
   async ({ step }) => {
     await step.run("sweep-holds", async () => runReleaseCheckoutHoldsJob());
-    return await step.run("send-18h-class-reminders", async () => {
-      return await runUpcomingClassRemindersJob();
-    });
+    const reminders = await step.run("send-18h-class-reminders", runUpcomingClassRemindersJob);
+    const queue = await step.run("retry-notifications", runNotificationQueueJob);
+    await step.run("check-email-delivery", runEmailDeliveryChecks);
+    return { reminders, queue };
   }
 );
 

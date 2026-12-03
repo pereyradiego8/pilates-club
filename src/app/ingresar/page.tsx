@@ -3,19 +3,21 @@
 import { Suspense, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
+import { authReturnPath } from "@/lib/auth-return";
 import { requestEmailOtpAction, verifyEmailOtpAction } from "@/server/actions/auth";
 
 function IngresarFormContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const nextPath = searchParams.get("next") ?? "/mi-cuenta";
+  const nextPath = authReturnPath(searchParams.get("next"));
 
   const [step, setStep] = useState<"EMAIL" | "OTP">("EMAIL");
   const [email, setEmail] = useState("");
   const [fullName, setFullName] = useState("");
   const [token, setToken] = useState("");
+  const [simulated, setSimulated] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(searchParams.get("error") === "auth_callback" ? "El enlace ya no está disponible. Pedí un nuevo código para continuar." : null);
   const [isPending, startTransition] = useTransition();
 
   const handleRequestOtp = (e: React.FormEvent) => {
@@ -26,12 +28,14 @@ function IngresarFormContent() {
     startTransition(async () => {
       const res = await requestEmailOtpAction({
         email,
+        next: nextPath,
         fullName: fullName.trim() || undefined,
       });
       if (!res.ok) {
         setError(res.error);
         return;
       }
+      setSimulated(res.simulated);
       setFeedback(res.message);
       setStep("OTP");
     });
@@ -47,7 +51,7 @@ function IngresarFormContent() {
         setError(res.error);
         return;
       }
-      router.push(nextPath);
+      router.replace(nextPath);
       router.refresh();
     });
   };
@@ -60,7 +64,8 @@ function IngresarFormContent() {
         </Link>
         <h1 className="text-3xl font-serif">Ingresá a tu cuenta</h1>
         <p className="text-sm text-ink-muted">
-          Sin contraseñas: te enviamos un código de 6 dígitos a tu email para reservar y gestionar tus packs.
+          {simulated ? "Acceso con una cuenta ficticia de staging."
+            : "Ingresá con un código para reservar y gestionar tus packs."}
         </p>
       </div>
 
@@ -115,22 +120,22 @@ function IngresarFormContent() {
         <form onSubmit={handleVerifyOtp} className="space-y-4">
           <div className="space-y-1.5">
             <label htmlFor="otp" className="text-xs font-medium uppercase tracking-wider text-ink-muted">
-              Código de 6 dígitos
+              {simulated ? "Código de prueba" : "Código de 6 dígitos"}
             </label>
             <input
               id="otp"
               type="text"
-              inputMode="numeric"
-              maxLength={6}
+              inputMode={simulated ? "text" : "numeric"}
+              maxLength={simulated ? 24 : 6}
               required
               value={token}
-              onChange={(e) => setToken(e.target.value.replace(/\D/g, ""))}
-              placeholder="000000"
+              onChange={(e) => setToken(simulated ? e.target.value.toLowerCase().replace(/[^a-f0-9]/g, "") : e.target.value.replace(/\D/g, ""))}
+              placeholder={simulated ? "Código de staging" : "000000"}
               className="w-full rounded-xl border border-border bg-canvas/60 px-4 py-3 text-center text-xl tracking-[0.4em] font-medium text-ink outline-none focus:border-ink"
             />
           </div>
 
-          <button type="submit" disabled={isPending || token.length !== 6} className="btn-primary w-full">
+          <button type="submit" disabled={isPending || token.length !== (simulated ? 24 : 6)} className="btn-primary w-full">
             {isPending ? "Verificando..." : "Confirmar e ingresar"}
           </button>
 

@@ -1,12 +1,14 @@
 "use server";
 
+import { TermsVersionChangedError } from "@/server/services/terms-version-error";
 import { createHash } from "crypto";
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, sql } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { z } from "zod";
 import { db, type DbTransaction } from "@/db";
 import { termsAcceptances, termsVersions, users } from "@/db/schema";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 
 export async function getCurrentTermsVersion() {
   const [current] = await db
@@ -28,10 +30,7 @@ const publishTermsSchema = z.object({
  * calcula su hash SHA-256 e incrementa automáticamente `version_number`.
  */
 export async function publishTermsVersionFromAdminAction(rawInput: unknown) {
-  const supabase = await createSupabaseServerClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser();
 
   if (!user) return { ok: false as const, error: "No autenticado." };
 
@@ -55,13 +54,14 @@ export async function publishTermsVersionFromAdminAction(rawInput: unknown) {
     .digest("hex");
 
   const result = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('pilates.terms.publish'))`);
     const [latest] = await tx
       .select()
       .from(termsVersions)
       .orderBy(desc(termsVersions.versionNumber))
       .limit(1);
 
-    if (latest && latest.contentSha256 === sha256) {
+    if (latest && latest.contentSha256 === sha256 && latest.title === parsed.data.title) {
       return { unchanged: true, version: latest };
     }
 
@@ -87,6 +87,11 @@ export async function publishTermsVersionFromAdminAction(rawInput: unknown) {
     return { unchanged: false, version: inserted };
   });
 
+  if (!result.unchanged) {
+    revalidatePath("/terminos");
+    revalidatePath("/");
+    revalidatePath("/reservar");
+  }
   return { ok: true as const, ...result };
 }
 
@@ -100,24 +105,24 @@ export async function recordLegalTermsAcceptance(
   params: {
     userId: string;
     acceptedTermsVersionNumber: number;
-    contextType: "ORDER_CHECKOUT" | "BOOKING_CONFIRM";
+    contextType: "ORDER_CHECKOUT" | "BOOKING_CONFIRM" | "STAFF_BOOKING_CONFIRM";
     referenceId: string;
   }
 ) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext('pilates.terms.publish'))`);
   const [currentTerms] = await tx
     .select()
     .from(termsVersions)
     .where(eq(termsVersions.isCurrent, true))
-    .limit(1);
+    .limit(1)
+    .for("share");
 
   if (!currentTerms) {
     throw new Error("Configuración incompleta: no existe versión vigente de Términos.");
   }
 
   if (currentTerms.versionNumber !== params.acceptedTermsVersionNumber) {
-    throw new Error(
-      "Los Términos y Condiciones se actualizaron recientemente. Por favor revisalos y aceptá la versión vigente."
-    );
+    throw new TermsVersionChangedError();
   }
 
   const reqHeaders = await headers();

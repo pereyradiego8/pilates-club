@@ -10,7 +10,8 @@ export interface PublicFaq {
 }
 
 export function FaqSection({ faqs }: { faqs: PublicFaq[] }) {
-  const [openId, setOpenId] = useState<string | null>(faqs[0]?.id ?? null);
+  const [openId, setOpenId] = useState<string | null>(null);
+  if (!faqs.length) return null;
 
   return (
     <section id="faq" className="py-16 sm:py-24 px-5 sm:px-8 max-w-4xl mx-auto space-y-10">

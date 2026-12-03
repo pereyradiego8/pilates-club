@@ -1,7 +1,11 @@
-import { asc, desc, eq, gte } from "drizzle-orm";
+import { AR_TIMEZONE, formatDateAR } from "@/lib/timezone";
+import { canShowCatalogFixtures, databaseUrl } from "@/lib/integration-env";
+import { approvedCouponUses } from "@/server/services/coupon-usage";
+import { and, asc, desc, eq, getTableColumns, gt, gte, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   checkoutAddons,
+  classSessions,
   cmsSections,
   coaches,
   disciplines,
@@ -20,9 +24,7 @@ import {
   DEFAULT_CONTACT_FOOTER_CONTENT,
   DEFAULT_HERO_CONTENT,
   DEFAULT_IMPORTANT_INFO_CONTENT,
-  FALLBACK_CHECKOUT_ADDONS,
   FALLBACK_COACHES,
-  FALLBACK_COUPONS,
   FALLBACK_DISCIPLINES,
   FALLBACK_EVENTS,
   FALLBACK_FAQS,
@@ -38,7 +40,7 @@ import {
 import { getDemoState } from "@/server/demo/local-demo-store";
 
 export function isDatabaseConfigured(): boolean {
-  const url = process.env.DATABASE_URL;
+  const url = databaseUrl();
   return Boolean(
     url && !url.includes("xxxx.supabase.co") && !url.includes("postgres.xxxx")
   );
@@ -46,6 +48,7 @@ export function isDatabaseConfigured(): boolean {
 
 export async function getPublicSiteData() {
   if (!isDatabaseConfigured()) {
+    if (!canShowCatalogFixtures()) throw new Error("El catálogo no está disponible temporalmente.");
     return {
       isLiveDb: false,
       hero: DEFAULT_HERO_CONTENT,
@@ -63,152 +66,126 @@ export async function getPublicSiteData() {
         versionNumber: 1,
         title: "Términos y Condiciones y Normas de Pilates Club ®",
         contentMarkdown: INITIAL_TERMS_MARKDOWN,
-        publishedAt: new Date(),
+        publishedAt: null,
       },
     };
   }
 
-  try {
-    const [
-      cmsRows,
-      disciplineRows,
-      coachRows,
-      packRows,
-      eventRows,
-      galleryRows,
-      testimonialRows,
-      faqRows,
-      currentTermsRows,
-    ] = await Promise.all([
-      db.select().from(cmsSections),
-      db
-        .select()
-        .from(disciplines)
-        .where(eq(disciplines.isActive, true))
-        .orderBy(asc(disciplines.sortOrder), asc(disciplines.name)),
-      db
-        .select()
-        .from(coaches)
-        .where(eq(coaches.isActive, true))
-        .orderBy(asc(coaches.sortOrder), asc(coaches.name)),
-      db
-        .select()
-        .from(packPlans)
-        .where(eq(packPlans.isActive, true))
-        .orderBy(asc(packPlans.sessionsCount)),
-      db
-        .select({
-          id: events.id,
-          slug: events.slug,
-          title: events.title,
-          eventType: events.eventType,
-          description: events.description,
-          startsAt: events.startsAt,
-          endsAt: events.endsAt,
-          priceArs: events.priceArs,
-          capacityTotal: events.capacityTotal,
-          seatsSold: events.seatsSold,
-          coverImageUrl: events.coverImageUrl,
-          isPublished: events.isPublished,
-          coachId: events.coachId,
-        })
-        .from(events)
-        .where(eq(events.isPublished, true))
-        .orderBy(asc(events.startsAt)),
-      db
-        .select()
-        .from(galleryItems)
-        .where(eq(galleryItems.isVisible, true))
-        .orderBy(asc(galleryItems.sortOrder)),
-      db
-        .select()
-        .from(testimonials)
-        .where(eq(testimonials.isVisible, true))
-        .orderBy(asc(testimonials.sortOrder)),
-      db
-        .select()
-        .from(faqs)
-        .where(eq(faqs.isVisible, true))
-        .orderBy(asc(faqs.sortOrder)),
-      db
-        .select()
-        .from(termsVersions)
-        .where(eq(termsVersions.isCurrent, true))
-        .limit(1),
-    ]);
+  const [
+    cmsRows,
+    disciplineRows,
+    coachRows,
+    packRows,
+    eventRows,
+    galleryRows,
+    testimonialRows,
+    faqRows,
+    currentTermsRows,
+  ] = await Promise.all([
+    db.select().from(cmsSections),
+    db
+      .select()
+      .from(disciplines)
+      .where(eq(disciplines.isActive, true))
+      .orderBy(asc(disciplines.sortOrder), asc(disciplines.name)),
+    db
+      .select()
+      .from(coaches)
+      .where(eq(coaches.isActive, true))
+      .orderBy(asc(coaches.sortOrder), asc(coaches.name)),
+    db
+      .select()
+      .from(packPlans)
+      .where(eq(packPlans.isActive, true))
+      .orderBy(asc(packPlans.sessionsCount)),
+    db
+      .select({
+        id: events.id,
+        slug: events.slug,
+        title: events.title,
+        eventType: events.eventType,
+        description: events.description,
+        startsAt: events.startsAt,
+        endsAt: events.endsAt,
+        priceArs: events.priceArs,
+        capacityTotal: events.capacityTotal,
+        seatsSold: events.seatsSold,
+        coverImageUrl: events.coverImageUrl,
+        isPublished: events.isPublished,
+        coachId: events.coachId,
+      })
+      .from(events)
+      .where(and(eq(events.isPublished, true), gt(events.startsAt, new Date())))
+      .orderBy(asc(events.startsAt)),
+    db
+      .select()
+      .from(galleryItems)
+      .where(eq(galleryItems.isVisible, true))
+      .orderBy(asc(galleryItems.sortOrder)),
+    db
+      .select()
+      .from(testimonials)
+      .where(eq(testimonials.isVisible, true))
+      .orderBy(asc(testimonials.sortOrder)),
+    db
+      .select()
+      .from(faqs)
+      .where(eq(faqs.isVisible, true))
+      .orderBy(asc(faqs.sortOrder)),
+    db
+      .select()
+      .from(termsVersions)
+      .where(eq(termsVersions.isCurrent, true))
+      .limit(1),
+  ]);
 
-    const cmsMap = new Map(cmsRows.map((r) => [r.sectionKey, r.content]));
-    const coachNameById = new Map(coachRows.map((c) => [c.id, c.name]));
+  const cmsMap = new Map(cmsRows.map((r) => [r.sectionKey, r.content]));
+  const coachNameById = new Map(coachRows.map((c) => [c.id, c.name]));
 
-    const hero = {
-      ...DEFAULT_HERO_CONTENT,
-      ...((cmsMap.get("hero") as Partial<HeroCmsContent>) ?? {}),
-    };
-    const about = {
-      ...DEFAULT_ABOUT_CONTENT,
-      ...((cmsMap.get("about") as Partial<AboutCmsContent>) ?? {}),
-    };
-    const importantInfo = {
-      ...DEFAULT_IMPORTANT_INFO_CONTENT,
-      ...((cmsMap.get("important_info") as Partial<ImportantInfoCmsContent>) ?? {}),
-    };
-    const contactFooter = {
-      ...DEFAULT_CONTACT_FOOTER_CONTENT,
-      ...((cmsMap.get("contact_footer") as Partial<ContactFooterCmsContent>) ?? {}),
-    };
+  const hero = {
+    ...DEFAULT_HERO_CONTENT,
+    ...((cmsMap.get("hero") as Partial<HeroCmsContent>) ?? {}),
+  };
+  const about = {
+    ...DEFAULT_ABOUT_CONTENT,
+    ...((cmsMap.get("about") as Partial<AboutCmsContent>) ?? {}),
+  };
+  const importantInfo = {
+    ...DEFAULT_IMPORTANT_INFO_CONTENT,
+    ...((cmsMap.get("important_info") as Partial<ImportantInfoCmsContent>) ?? {}),
+  };
+  const contactFooter = {
+    ...DEFAULT_CONTACT_FOOTER_CONTENT,
+    ...((cmsMap.get("contact_footer") as Partial<ContactFooterCmsContent>) ?? {}),
+  };
 
-    const mappedEvents = eventRows.map((ev) => ({
-      ...ev,
-      coachName: ev.coachId
-        ? coachNameById.get(ev.coachId) ?? "Equipo Pilates Club ®"
-        : "Equipo Pilates Club ®",
-    }));
+  const mappedEvents = eventRows.map((ev) => ({
+    ...ev,
+    coachName: ev.coachId
+      ? coachNameById.get(ev.coachId) ?? "Equipo Pilates Club ®"
+      : "Equipo Pilates Club ®",
+  }));
 
-    return {
-      isLiveDb: true,
-      hero,
-      about,
-      importantInfo,
-      contactFooter,
-      disciplines:
-        disciplineRows.length > 0 ? disciplineRows : FALLBACK_DISCIPLINES,
-      coaches: coachRows.length > 0 ? coachRows : FALLBACK_COACHES,
-      packs: packRows.length > 0 ? packRows : FALLBACK_PACK_PLANS,
-      events: mappedEvents.length > 0 ? mappedEvents : FALLBACK_EVENTS,
-      gallery: galleryRows.length > 0 ? galleryRows : FALLBACK_GALLERY,
-      testimonials:
-        testimonialRows.length > 0 ? testimonialRows : FALLBACK_TESTIMONIALS,
-      faqs: faqRows.length > 0 ? faqRows : FALLBACK_FAQS,
-      terms: currentTermsRows[0] ?? {
-        versionNumber: 1,
-        title: "Términos y Condiciones y Normas de Pilates Club ®",
-        contentMarkdown: INITIAL_TERMS_MARKDOWN,
-        publishedAt: new Date(),
-      },
-    };
-  } catch (err) {
-    console.warn("Fallback activado en getPublicSiteData:", err);
-    return {
-      isLiveDb: false,
-      hero: DEFAULT_HERO_CONTENT,
-      about: DEFAULT_ABOUT_CONTENT,
-      importantInfo: DEFAULT_IMPORTANT_INFO_CONTENT,
-      contactFooter: DEFAULT_CONTACT_FOOTER_CONTENT,
-      disciplines: FALLBACK_DISCIPLINES,
-      coaches: FALLBACK_COACHES,
-      packs: FALLBACK_PACK_PLANS,
-      events: FALLBACK_EVENTS,
-      gallery: FALLBACK_GALLERY,
-      testimonials: FALLBACK_TESTIMONIALS,
-      faqs: FALLBACK_FAQS,
-      terms: {
-        versionNumber: 1,
-        title: "Términos y Condiciones y Normas de Pilates Club ®",
-        contentMarkdown: INITIAL_TERMS_MARKDOWN,
-        publishedAt: new Date(),
-      },
-    };
-  }
+  return {
+    isLiveDb: true,
+    hero,
+    about,
+    importantInfo,
+    contactFooter,
+    disciplines: disciplineRows,
+    coaches: coachRows,
+    packs: packRows,
+    events: mappedEvents,
+    gallery: galleryRows,
+    testimonials: testimonialRows,
+    faqs: faqRows,
+    terms: currentTermsRows[0] ?? {
+      versionNumber: 0,
+      title: "Términos pendientes de publicación",
+      contentMarkdown: "El estudio todavía no publicó sus términos. La compra y la confirmación de reservas estarán disponibles cuando se publiquen.",
+      publishedAt: null,
+    },
+  };
 }
 
 export async function getAdminWorkspaceData() {
@@ -240,78 +217,71 @@ export async function getAdminWorkspaceData() {
     };
   }
 
-  try {
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const [
-      allDisciplines,
-      allCoaches,
-      allPacks,
-      allEvents,
-      allAddons,
-      allCoupons,
-      schedules,
-      exceptions,
-      termsHistory,
-    ] = await Promise.all([
-      db.select().from(disciplines).orderBy(asc(disciplines.sortOrder)),
-      db.select().from(coaches).orderBy(asc(coaches.sortOrder)),
-      db.select().from(packPlans).orderBy(asc(packPlans.sessionsCount)),
-      db.select().from(events).orderBy(desc(events.startsAt)),
-      db
-        .select()
-        .from(checkoutAddons)
-        .orderBy(asc(checkoutAddons.sortOrder), desc(checkoutAddons.createdAt)),
-      db
-        .select()
-        .from(discountCoupons)
-        .orderBy(desc(discountCoupons.createdAt)),
-      db
-        .select()
-        .from(weeklySchedules)
-        .orderBy(asc(weeklySchedules.dayOfWeek), asc(weeklySchedules.startTime)),
-      db
-        .select()
-        .from(scheduleExceptions)
-        .where(gte(scheduleExceptions.exceptionDate, todayStr))
-        .orderBy(asc(scheduleExceptions.exceptionDate)),
-      db
-        .select()
-        .from(termsVersions)
-        .orderBy(desc(termsVersions.versionNumber)),
-    ]);
+  const todayStr = formatDateAR(new Date(), "yyyy-MM-dd");
+  const [
+    allDisciplines,
+    allCoaches,
+    allPacks,
+    allEvents,
+    allAddons,
+    allCoupons,
+    schedules,
+    exceptions,
+    occupiedHolidays,
+    termsHistory,
+  ] = await Promise.all([
+    db.select().from(disciplines).orderBy(asc(disciplines.sortOrder)),
+    db.select().from(coaches).orderBy(asc(coaches.sortOrder)),
+    db.select().from(packPlans).orderBy(asc(packPlans.sessionsCount)),
+    db.select().from(events).orderBy(desc(events.startsAt)),
+    db
+      .select()
+      .from(checkoutAddons)
+      .orderBy(asc(checkoutAddons.sortOrder), desc(checkoutAddons.createdAt)),
+    db
+      .select({ ...getTableColumns(discountCoupons), usesCount: approvedCouponUses })
+      .from(discountCoupons)
+      .orderBy(desc(discountCoupons.createdAt)),
+    db
+      .select()
+      .from(weeklySchedules)
+      .orderBy(asc(weeklySchedules.dayOfWeek), asc(weeklySchedules.startTime)),
+    db
+      .select()
+      .from(scheduleExceptions)
+      .where(gte(scheduleExceptions.exceptionDate, todayStr))
+      .orderBy(asc(scheduleExceptions.exceptionDate)),
+    db.execute<{ day: string; count: number }>(sql`
+      SELECT (starts_at AT TIME ZONE ${AR_TIMEZONE})::date::text AS day, count(*)::int AS count
+      FROM class_sessions WHERE status = 'HOLIDAY_CLOSED' AND seats_occupied > 0
+        AND (starts_at AT TIME ZONE ${AR_TIMEZONE})::date >= ${todayStr}::date
+      GROUP BY day
+    `),
+    db
+      .select()
+      .from(termsVersions)
+      .orderBy(desc(termsVersions.versionNumber)),
+  ]);
 
-    const coachMap = new Map(allCoaches.map((c) => [c.id, c.name]));
+  const coachMap = new Map(allCoaches.map((c) => [c.id, c.name]));
 
-    return {
-      ...publicData,
-      allDisciplines,
-      allCoaches,
-      allPacks,
-      allEvents: allEvents.map((ev) => ({
-        ...ev,
-        coachName: ev.coachId
-          ? coachMap.get(ev.coachId) ?? "Sin asignar"
-          : "Equipo Pilates Club ®",
-      })),
-      allAddons:
-        allAddons.length > 0 ? allAddons : FALLBACK_CHECKOUT_ADDONS,
-      allCoupons: allCoupons.length > 0 ? allCoupons : FALLBACK_COUPONS,
-      weeklySchedules: schedules,
-      scheduleExceptions: exceptions,
-      termsHistory,
-    };
-  } catch {
-    return {
-      ...publicData,
-      allDisciplines: FALLBACK_DISCIPLINES,
-      allCoaches: FALLBACK_COACHES,
-      allPacks: FALLBACK_PACK_PLANS,
-      allEvents: FALLBACK_EVENTS,
-      allAddons: FALLBACK_CHECKOUT_ADDONS,
-      allCoupons: FALLBACK_COUPONS,
-      weeklySchedules: [],
-      scheduleExceptions: [],
-      termsHistory: [],
-    };
-  }
+  return {
+    ...publicData,
+    allDisciplines,
+    allCoaches,
+    allPacks,
+    allEvents: allEvents.map((ev) => ({
+      ...ev,
+      coachName: ev.coachId
+        ? coachMap.get(ev.coachId) ?? "Sin asignar"
+        : "Equipo Pilates Club ®",
+    })),
+    allAddons,
+    allCoupons,
+    weeklySchedules: schedules,
+    scheduleExceptions: exceptions.map((exception) => ({
+      ...exception, occupiedSessions: occupiedHolidays.find((row) => row.day === exception.exceptionDate)?.count ?? 0,
+    })),
+    termsHistory,
+  };
 }

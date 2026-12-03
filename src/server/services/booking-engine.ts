@@ -1,3 +1,8 @@
+import { releaseExpiredCheckoutHolds } from "@/server/services/checkout-holds";
+import { checkoutWindowMs } from "@/lib/pack-coupon";
+import { assertCouponCapacity, CouponCapacityError, couponUsage } from "@/server/services/coupon-usage";
+import { discountCoupons } from "@/db/schema";
+import { randomBytes } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { db, type DbTransaction } from "@/db";
 import {
@@ -31,12 +36,7 @@ import {
 } from "./notifications";
 
 function generateUniqueVoucherCode(): string {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let suffix = "";
-  for (let i = 0; i < 5; i++) {
-    suffix += alphabet[Math.floor(Math.random() * alphabet.length)];
-  }
-  return `PC-SPA-${suffix}`;
+  return `PC-SPA-${randomBytes(12).toString("hex").toUpperCase()}`;
 }
 
 async function consumeCreditsFromUserPacksTx(
@@ -44,9 +44,12 @@ async function consumeCreditsFromUserPacksTx(
   params: {
     userId: string;
     bookingIdsWithTitles: Array<{ bookingId: string; label: string }>;
+    now?: Date;
+    performedBy?: string;
   }
 ): Promise<Array<{ bookingId: string; userPackId: string }>> {
-  const now = new Date();
+  const now = params.now ?? new Date();
+  const eligibilityAt = now.toISOString();
 
   const lockedPacksResult = await tx.execute(sql`
     SELECT id, sessions_remaining, activation_trigger, validity_days, status, expires_at
@@ -54,7 +57,8 @@ async function consumeCreditsFromUserPacksTx(
     WHERE user_id = ${params.userId}::uuid
       AND status IN ('ACTIVE', 'PENDING_FIRST_USE')
       AND sessions_remaining > 0
-      AND (expires_at IS NULL OR expires_at > NOW())
+      AND (activated_at IS NULL OR activated_at <= ${eligibilityAt}::timestamptz)
+      AND (expires_at IS NULL OR expires_at > ${eligibilityAt}::timestamptz)
     ORDER BY
       CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END ASC,
       expires_at ASC NULLS LAST,
@@ -126,7 +130,7 @@ async function consumeCreditsFromUserPacksTx(
       delta: -1,
       balanceAfter: newRemaining,
       notes: item.label,
-      performedBy: params.userId,
+      performedBy: params.performedBy ?? params.userId,
     });
 
     assignments.push({
@@ -142,6 +146,7 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
   userId: string;
   classSessionIds: string[];
   acceptedTermsVersion: number;
+  staffOverride?: { actorId: string; reason: string };
 }) {
   const uniqueSortedSessionIds = Array.from(
     new Set(params.classSessionIds)
@@ -151,15 +156,19 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
   }
 
   const txResult = await db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT public.release_expired_booking_holds()`);
+    await releaseExpiredCheckoutHolds(tx);
 
     // Serializa reservas concurrentes de una misma alumna, incluso cuando
     // los turnos seleccionados son sesiones distintas que podrían superponerse.
-    await tx
-      .select({ id: users.id })
+    const [studentProfile] = await tx
+      .select({ role: users.role })
       .from(users)
       .where(eq(users.id, params.userId))
       .for("update");
+
+    if (params.staffOverride && studentProfile?.role !== "ALUMNA") {
+      throw new Error("Seleccioná una alumna válida.");
+    }
 
     const lockedSessions = await tx
       .select()
@@ -217,7 +226,7 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
     const legalMeta = await recordLegalTermsAcceptance(tx, {
       userId: params.userId,
       acceptedTermsVersionNumber: params.acceptedTermsVersion,
-      contextType: "BOOKING_CONFIRM",
+      contextType: params.staffOverride ? "STAFF_BOOKING_CONFIRM" : "BOOKING_CONFIRM",
       referenceId: batchId,
     });
 
@@ -254,13 +263,16 @@ export async function confirmMultiClassBookingBatchWithPack(params: {
 
       insertedBookingMeta.push({
         bookingId,
-        label: `Reserva turno ${sess.startsAt.toISOString()}`,
+        label: params.staffOverride
+          ? `Reserva excepcional: ${params.staffOverride.reason}`
+          : `Reserva turno ${sess.startsAt.toISOString()}`,
       });
     }
 
     const packAssignments = await consumeCreditsFromUserPacksTx(tx, {
       userId: params.userId,
       bookingIdsWithTitles: insertedBookingMeta,
+      performedBy: params.staffOverride?.actorId,
     });
 
     for (const assign of packAssignments) {
@@ -513,6 +525,9 @@ export async function executeSixHourCancellationTx(params: {
 export async function fulfillApprovedOrderTransaction(params: {
   orderId: string;
   mpPaymentId: string;
+  providerApprovedAt?: Date;
+  bankTransferApproval?: true;
+  simulateFixedEnrollment?: true;
 }) {
   const outcome = await db.transaction(async (tx) => {
     const [order] = await tx
@@ -525,8 +540,42 @@ export async function fulfillApprovedOrderTransaction(params: {
       throw new Error(`Orden ${params.orderId} no encontrada.`);
     }
 
-    if (order.paymentStatus === "APPROVED") {
+    if (params.bankTransferApproval && (
+      order.paymentMethod !== "BANK_TRANSFER" ||
+      !["UNDER_REVIEW", "APPROVED"].includes(order.paymentStatus)
+    )) {
+      throw new Error("Solo podés aprobar una transferencia informada y en revisión.");
+    }
+
+    if (order.paymentStatus === "TRANSFER_REJECTED") {
+      throw new Error("La transferencia ya fue rechazada.");
+    }
+
+    if (["APPROVED", "COUPON_PAYMENT_REVIEW", "FIXED_PAYMENT_REVIEW", "REFUNDED"].includes(order.paymentStatus)) {
+      if (order.paymentMethod === "MERCADOPAGO" && order.mpPaymentId !== params.mpPaymentId) {
+        throw new Error("La orden ya tiene registrado otro pago de Mercado Pago.");
+      }
       return { alreadyProcessed: true as const, order };
+    }
+
+    if (order.couponId) {
+      const [coupon] = await tx.select().from(discountCoupons)
+        .where(eq(discountCoupons.id, order.couponId)).for("update");
+      const now = new Date();
+      const usage = await couponUsage(tx, coupon.id, now, order.userId, order.id);
+      try {
+        assertCouponCapacity(coupon, usage);
+      } catch (error) {
+        if (!(error instanceof CouponCapacityError) || order.paymentMethod !== "MERCADOPAGO" ||
+            !params.providerApprovedAt || now.getTime() - order.createdAt.getTime() < checkoutWindowMs) throw error;
+
+        const [reviewOrder] = await tx.update(orders).set({
+          paymentStatus: "COUPON_PAYMENT_REVIEW",
+          mpPaymentId: params.mpPaymentId,
+          paidAt: params.providerApprovedAt,
+        }).where(eq(orders.id, order.id)).returning();
+        return { alreadyProcessed: true as const, order: reviewOrder };
+      }
     }
 
     const now = new Date();
@@ -568,21 +617,26 @@ export async function fulfillApprovedOrderTransaction(params: {
           .where(eq(packPlans.id, item.referenceId));
 
         if (plan) {
-          const immediate = plan.activationTrigger === "ON_PURCHASE";
+          const snapshot = item.metadata as Partial<Pick<typeof plan,
+            "sessionsCount" | "validityDays" | "activationTrigger">>;
+          const sessionsCount = snapshot.sessionsCount ?? plan.sessionsCount;
+          const validityDays = snapshot.validityDays ?? plan.validityDays;
+          const activationTrigger = snapshot.activationTrigger ?? plan.activationTrigger;
+          const immediate = activationTrigger === "ON_PURCHASE";
           const [createdPack] = await tx
             .insert(userPacks)
             .values({
               userId: order.userId,
               packPlanId: plan.id,
               orderId: order.id,
-              sessionsInitial: plan.sessionsCount,
-              sessionsRemaining: plan.sessionsCount,
-              activationTrigger: plan.activationTrigger,
-              validityDays: plan.validityDays,
+              sessionsInitial: sessionsCount,
+              sessionsRemaining: sessionsCount,
+              activationTrigger: activationTrigger,
+              validityDays: validityDays,
               purchasedAt: now,
               activatedAt: immediate ? now : null,
               expiresAt: immediate
-                ? computePackExpirationUtc(now, plan.validityDays)
+                ? computePackExpirationUtc(now, validityDays)
                 : null,
               status: immediate ? "ACTIVE" : "PENDING_FIRST_USE",
             })
@@ -593,14 +647,14 @@ export async function fulfillApprovedOrderTransaction(params: {
             userPackId: createdPack.id,
             orderId: order.id,
             movementType: "PURCHASE_CREDIT",
-            delta: plan.sessionsCount,
-            balanceAfter: plan.sessionsCount,
-            notes: `Compra aprobada (${plan.name}) · MP #${params.mpPaymentId}`,
+            delta: sessionsCount,
+            balanceAfter: sessionsCount,
+            notes: `Compra aprobada (${item.titleSnapshot}) · MP #${params.mpPaymentId}`,
           });
 
           creditedPackMeta = {
-            name: plan.name,
-            sessionsCount: plan.sessionsCount,
+            name: item.titleSnapshot,
+            sessionsCount: sessionsCount,
           };
         }
       }
@@ -610,6 +664,7 @@ export async function fulfillApprovedOrderTransaction(params: {
           subscriptionId: item.referenceId,
           orderId: order.id,
           mpPaymentId: params.mpPaymentId,
+          simulateEnrollment: params.simulateFixedEnrollment,
         });
         creditedPackMeta = {
           name: `${subActivation.packName} (Horario Fijo)`,
@@ -624,11 +679,12 @@ export async function fulfillApprovedOrderTransaction(params: {
           .where(eq(checkoutAddons.id, item.referenceId));
 
         if (addon) {
+          const snapshot = item.metadata as Partial<Pick<typeof addon, "voucherValidityDays" | "partnerName">>;
           for (let q = 0; q < item.quantity; q++) {
             const voucherCode = generateUniqueVoucherCode();
             const expiresAt = computePackExpirationUtc(
               now,
-              addon.voucherValidityDays
+              snapshot.voucherValidityDays ?? addon.voucherValidityDays
             );
 
             await tx.insert(addonVouchers).values({
@@ -644,9 +700,9 @@ export async function fulfillApprovedOrderTransaction(params: {
 
             issuedVouchers.push({
               code: voucherCode,
-              title: addon.title,
-              priceArs: addon.priceArs,
-              partnerName: addon.partnerName,
+              title: item.titleSnapshot,
+              priceArs: item.unitPriceArs,
+              partnerName: snapshot.partnerName ?? addon.partnerName,
               partnerEmail: addon.partnerNotifyEmail ?? "pilatesclubb@gmail.com",
               partnerWhatsapp: addon.partnerNotifyWhatsapp,
             });
@@ -691,6 +747,7 @@ export async function fulfillApprovedOrderTransaction(params: {
       if (heldBookings.length > 0) {
         const assignments = await consumeCreditsFromUserPacksTx(tx, {
           userId: order.userId,
+          now,
           bookingIdsWithTitles: heldBookings.map((b) => ({
             bookingId: b.id,
             label: `Confirmación automática post-pago orden #${order.orderNumber}`,
@@ -788,8 +845,6 @@ export async function fulfillApprovedOrderTransaction(params: {
       partnerName: v.partnerName,
       partnerEmail: v.partnerEmail,
       partnerWhatsapp: v.partnerWhatsapp,
-      studentName: outcome.student.fullName,
-      studentEmail: outcome.student.email,
     });
   }
 

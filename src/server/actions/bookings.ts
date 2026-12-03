@@ -1,6 +1,6 @@
 "use server";
 
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, lte, or } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { db } from "@/db";
@@ -12,7 +12,7 @@ import {
   users,
   waitlistEntries,
 } from "@/db/schema";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 import {
   demoCancelBooking,
   demoConfirmBookingsWithPacks,
@@ -23,6 +23,7 @@ import {
   confirmMultiClassBookingBatchWithPack,
   executeSixHourCancellationTx,
 } from "@/server/services/booking-engine";
+import { TermsVersionChangedError } from "@/server/services/terms-version-error";
 import { requireAdminOrStaff } from "./admin-guard";
 
 const confirmBatchSchema = z.object({
@@ -45,14 +46,12 @@ export async function confirmBookingBatchAction(rawInput: unknown) {
       return res;
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
 
     if (!user) {
       return {
         ok: false as const,
+        authenticationRequired: true as const,
         error: "Ingresá con tu email para confirmar tus reservas.",
       };
     }
@@ -71,6 +70,7 @@ export async function confirmBookingBatchAction(rawInput: unknown) {
   } catch (err) {
     return {
       ok: false as const,
+      code: err instanceof TermsVersionChangedError ? "TERMS_CHANGED" as const : undefined,
       error: err instanceof Error ? err.message : "No pudimos confirmar tu reserva.",
     };
   }
@@ -86,10 +86,7 @@ export async function cancelBookingAction(bookingId: string) {
       return res;
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
 
     if (!user) {
       return { ok: false as const, error: "Sesión expirada." };
@@ -124,10 +121,7 @@ export async function joinClassWaitlistAction(classSessionId: string) {
       return { ok: true as const };
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
 
     if (!user) {
       return {
@@ -159,7 +153,7 @@ export async function joinClassWaitlistAction(classSessionId: string) {
 const preferencesSchema = z.object({
   fullName: z.string().trim().min(2, "Ingresá tu nombre."),
   phoneE164: z.string().trim().optional(),
-  whatsappOptIn: z.boolean(),
+  whatsappOptIn: z.boolean().optional(),
   emergencyNotes: z.string().trim().max(500).optional(),
 });
 
@@ -171,16 +165,13 @@ export async function updateAlumnaPreferencesAction(rawInput: unknown) {
       const demo = getDemoState();
       demo.profile.fullName = data.fullName;
       demo.profile.phoneE164 = data.phoneE164 ?? "";
-      demo.profile.whatsappOptIn = data.whatsappOptIn;
+      if (data.whatsappOptIn !== undefined) demo.profile.whatsappOptIn = data.whatsappOptIn;
       demo.profile.emergencyNotes = data.emergencyNotes ?? "";
       revalidatePath("/mi-cuenta");
       return { ok: true as const };
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
     if (!user) return { ok: false as const, error: "Sesión expirada." };
 
     await db
@@ -188,8 +179,10 @@ export async function updateAlumnaPreferencesAction(rawInput: unknown) {
       .set({
         fullName: data.fullName,
         phoneE164: data.phoneE164 || null,
-        whatsappOptIn: data.whatsappOptIn,
-        whatsappOptInAt: data.whatsappOptIn ? new Date() : null,
+        ...(data.whatsappOptIn === undefined ? {} : {
+          whatsappOptIn: data.whatsappOptIn,
+          whatsappOptInAt: data.whatsappOptIn ? new Date() : null,
+        }),
         emergencyNotes: data.emergencyNotes || null,
       })
       .where(eq(users.id, user.id));
@@ -235,57 +228,75 @@ export async function markBookingAttendanceAction(
   }
 }
 
+const staffBookingSchema = z.object({
+  userId: z.string().uuid(),
+  classSessionId: z.string().uuid(),
+  acceptedTermsVersion: z.number().int().positive(),
+  consentConfirmed: z.literal(true),
+  reason: z.string().trim().min(5).max(500),
+});
+
+export async function adminExceptionalBookingAction(rawInput: unknown) {
+  try {
+    const admin = await requireAdminOrStaff();
+    const parsed = staffBookingSchema.parse(rawInput);
+    await confirmMultiClassBookingBatchWithPack({
+      userId: parsed.userId,
+      classSessionIds: [parsed.classSessionId],
+      acceptedTermsVersion: parsed.acceptedTermsVersion,
+      staffOverride: { actorId: admin.id, reason: parsed.reason },
+    });
+    revalidatePath("/admin/operacion");
+    revalidatePath("/mi-cuenta");
+    revalidatePath("/reservar");
+    return { ok: true as const };
+  } catch (err) {
+    return { ok: false as const, error: err instanceof Error ? err.message : "No se pudo registrar la reserva." };
+  }
+}
+
 const manualAdjustSchema = z.object({
-  userId: z.string().min(1),
+  userId: z.string().uuid(),
+  packId: z.string().uuid().optional(),
   deltaSessions: z.coerce.number().int().refine((n) => n !== 0, "El ajuste no puede ser 0."),
-  reason: z.string().trim().min(5, "Detallá el motivo del ajuste para el libro de auditoría."),
+  reason: z.string().trim().min(5, "Detallá el motivo del ajuste para el libro de auditoría.").max(500),
 });
 
 export async function adminManualSessionAdjustmentAction(rawInput: unknown) {
   try {
     const parsed = manualAdjustSchema.parse(rawInput);
 
-    if (!isDatabaseConfigured()) {
-      const demo = getDemoState();
-      const pack = demo.userPacks[0];
-      if (!pack) return { ok: false as const, error: "La alumna no tiene packs." };
-      pack.sessionsRemaining = Math.max(0, pack.sessionsRemaining + parsed.deltaSessions);
-      demo.ledger.unshift({
-        id: `demo-adj-${Date.now()}`,
-        createdAt: new Date(),
-        movementType: "ADMIN_ADJUSTMENT",
-        packName: pack.packName,
-        delta: parsed.deltaSessions,
-        balanceAfter: pack.sessionsRemaining,
-        notes: `Ajuste manual Admin: ${parsed.reason}`,
-      });
-      revalidatePath("/admin/operacion");
-      revalidatePath("/mi-cuenta");
-      return { ok: true as const };
-    }
-
     const admin = await requireAdminOrStaff();
 
     await db.transaction(async (tx) => {
+      const [student] = await tx.select({ id: users.id }).from(users)
+        .where(and(eq(users.id, parsed.userId), eq(users.role, "ALUMNA"))).for("update");
+      if (!student) throw new Error("Seleccioná una alumna válida.");
+      const now = new Date();
       const [existingPack] = await tx
         .select()
         .from(userPacks)
         .where(
           and(
             eq(userPacks.userId, parsed.userId),
-            eq(userPacks.status, "ACTIVE")
+            parsed.packId ? eq(userPacks.id, parsed.packId) : undefined,
+            inArray(userPacks.status, ["ACTIVE", "PENDING_FIRST_USE"]),
+            or(isNull(userPacks.activatedAt), lte(userPacks.activatedAt, now)),
+            or(isNull(userPacks.expiresAt), gt(userPacks.expiresAt, now))
           )
         )
+        .orderBy(asc(userPacks.expiresAt), asc(userPacks.purchasedAt), asc(userPacks.id))
         .limit(1)
         .for("update");
 
       if (existingPack) {
-        const nextRem = Math.max(0, existingPack.sessionsRemaining + parsed.deltaSessions);
+        const nextRem = existingPack.sessionsRemaining + parsed.deltaSessions;
+        if (nextRem < 0) throw new Error(`Saldo insuficiente en el pack seleccionado (${existingPack.sessionsRemaining} sesiones).`);
         await tx
           .update(userPacks)
           .set({
             sessionsRemaining: nextRem,
-            status: nextRem === 0 ? "EXHAUSTED" : "ACTIVE",
+            status: nextRem === 0 ? "EXHAUSTED" : existingPack.status,
           })
           .where(eq(userPacks.id, existingPack.id));
 
@@ -299,8 +310,8 @@ export async function adminManualSessionAdjustmentAction(rawInput: unknown) {
           performedBy: admin.id,
         });
       } else {
-        if (parsed.deltaSessions < 0) {
-          throw new Error("La alumna no posee un pack activo sobre el cual descontar sesiones.");
+        if (parsed.packId || parsed.deltaSessions < 0) {
+          throw new Error("La alumna no posee un pack utilizable sobre el cual descontar sesiones.");
         }
         const [firstPlan] = await tx.select().from(packPlans).limit(1);
         if (!firstPlan) throw new Error("No hay planes configurados.");

@@ -1,24 +1,33 @@
+import { providerSetting } from "@/lib/integration-env";
+import { isDatabaseConfigured } from "@/server/queries/public-site";
 import { NextResponse } from "next/server";
-import { and, eq, lt, or } from "drizzle-orm";
+import { and, eq, inArray, lt, or } from "drizzle-orm";
 import { db } from "@/db";
 import {
   fixedSubscriptions,
   orders,
+  orderItems,
   users,
   webhookEvents,
 } from "@/db/schema";
 import {
   fetchMpAuthorizedPayment,
+  hasRealMercadoPagoToken,
   fetchMpPaymentById,
+  getMpMandate,
   verifyMercadoPagoWebhookSignature,
 } from "@/lib/mercadopago";
 import { fulfillApprovedOrderTransaction } from "@/server/services/booking-engine";
-import { activateOrRenewFixedSubscriptionTx } from "@/server/services/fixed-subscriptions-engine";
+import { activateOrRenewFixedSubscriptionTx, FixedPaymentNeedsReconciliation } from "@/server/services/fixed-subscriptions-engine";
 import { sendPackPurchaseWithSixHourPolicy } from "@/server/services/notifications";
 
 const STALE_PROCESSING_WINDOW_MS = 10 * 60 * 1000;
 
 export async function POST(request: Request) {
+  const secret = providerSetting("MP", "MP_WEBHOOK_SECRET");
+  if (!secret || !hasRealMercadoPagoToken() || !isDatabaseConfigured()) {
+    return NextResponse.json({ error: "Webhook de Mercado Pago no disponible." }, { status: 503 });
+  }
   let claimedWebhookEventId: string | null = null;
 
   try {
@@ -44,7 +53,7 @@ export async function POST(request: Request) {
 
     const xSignature = request.headers.get("x-signature");
     const xRequestId = request.headers.get("x-request-id");
-    const secret = process.env.MP_WEBHOOK_SECRET ?? "";
+
 
     const signatureValid = verifyMercadoPagoWebhookSignature({
       xSignature,
@@ -53,7 +62,7 @@ export async function POST(request: Request) {
       secret,
     });
 
-    if (process.env.NODE_ENV === "production" && !signatureValid) {
+    if (!signatureValid) {
       return NextResponse.json(
         { error: "Invalid webhook signature" },
         { status: 401 }
@@ -61,7 +70,10 @@ export async function POST(request: Request) {
     }
 
     const action = String(rawBody.action ?? "event");
-    const externalEventId = `${topic}:${dataId}:${action}`;
+    const notificationId = rawBody.id;
+    const resourceEvent = `${topic}:${dataId}:${action}`;
+    const externalEventId = typeof notificationId === "number" || typeof notificationId === "string"
+      ? `${resourceEvent}:${notificationId}` : resourceEvent;
     const now = new Date();
     const staleBefore = new Date(now.getTime() - STALE_PROCESSING_WINDOW_MS);
 
@@ -102,7 +114,7 @@ export async function POST(request: Request) {
         // Antes de esta corrección los eventos se marcaban PROCESSED antes
         // de acreditar la orden. Recupera esos casos si MP confirma el pago
         // pero la orden local todavía figura pendiente.
-        let needsLegacyRecovery = false;
+        let needsLegacyRecovery = ["subscription_authorized_payment", "authorized_payment", "subscription_preapproval", "preapproval"].includes(topic);
         if (topic === "payment") {
           const previousPayment = await fetchMpPaymentById(dataId);
           if (
@@ -115,7 +127,7 @@ export async function POST(request: Request) {
               .where(eq(orders.id, previousPayment.external_reference))
               .limit(1);
             needsLegacyRecovery =
-              Boolean(relatedOrder) && relatedOrder.paymentStatus !== "APPROVED";
+              relatedOrder?.paymentStatus === "PENDING";
           }
         }
 
@@ -225,13 +237,13 @@ export async function POST(request: Request) {
 
         if (
           order.paymentStatus !== "PENDING" &&
-          order.paymentStatus !== "APPROVED"
+          !["APPROVED", "COUPON_PAYMENT_REVIEW", "REFUNDED"].includes(order.paymentStatus)
         ) {
           throw new Error("La orden no está en un estado habilitado para acreditación.");
         }
 
         if (
-          order.paymentStatus === "APPROVED" &&
+          order.paymentStatus !== "PENDING" &&
           order.mpPaymentId &&
           order.mpPaymentId !== String(mpPayment.id)
         ) {
@@ -241,6 +253,7 @@ export async function POST(request: Request) {
         await fulfillApprovedOrderTransaction({
           orderId: order.id,
           mpPaymentId: String(mpPayment.id),
+          providerApprovedAt: mpPayment.date_approved ? new Date(mpPayment.date_approved) : new Date(),
         });
       }
     }
@@ -260,12 +273,61 @@ export async function POST(request: Request) {
       if (sub) {
         const payStatus = authPayment.payment?.status ?? authPayment.status;
         if (payStatus === "approved" || payStatus === "processed") {
-          const paymentId = String(authPayment.payment?.id ?? authPayment.id);
+          if (!authPayment.payment?.id) throw new Error("El débito todavía no tiene un pago confirmado.");
+          const paymentId = String(authPayment.payment.id);
+          const [recordedReview] = await db.select({ id: orders.id })
+            .from(orders).innerJoin(orderItems, eq(orderItems.orderId, orders.id))
+            .where(and(
+              eq(orders.mpPaymentId, paymentId),
+              eq(orderItems.referenceId, sub.id),
+              eq(orderItems.itemType, "FIXED_SUBSCRIPTION_INIT"),
+              inArray(orders.paymentStatus, ["FIXED_PAYMENT_REVIEW", "REFUNDED"]),
+            )).limit(1);
+          if (recordedReview) {
+            await db.update(webhookEvents).set({ status: "PROCESSED", processedAt: new Date() })
+              .where(eq(webhookEvents.id, claimedWebhookEventId!));
+            return NextResponse.json({ duplicate: true });
+          }
+          const receipt = await fetchMpPaymentById(paymentId);
+          if (receipt.status !== "approved" || receipt.currency_id !== "ARS" ||
+              Number(receipt.transaction_amount) !== sub.recurringAmountArs) {
+            throw new Error("El débito no coincide con el importe aprobado del abono.");
+          }
           const renewed = await db.transaction(async (tx) => {
-            return await activateOrRenewFixedSubscriptionTx(tx, {
-              subscriptionId: sub.id,
-              mpPaymentId: paymentId,
-            });
+            try {
+              return await activateOrRenewFixedSubscriptionTx(tx, {
+                subscriptionId: sub.id,
+                mpPaymentId: paymentId,
+              });
+            } catch (error) {
+              if (!(error instanceof FixedPaymentNeedsReconciliation)) throw error;
+
+              const [order] = await tx.insert(orders).values({
+                userId: sub.userId,
+                subtotalArs: sub.recurringAmountArs,
+                totalArs: sub.recurringAmountArs,
+                paymentMethod: "MERCADOPAGO",
+                paymentStatus: "FIXED_PAYMENT_REVIEW",
+                mpPaymentId: paymentId,
+                paidAt: receipt.date_approved ? new Date(receipt.date_approved) : new Date(),
+                termsVersionId: sub.termsVersionId,
+                termsVersion: sub.termsVersion,
+                termsAcceptedAt: sub.termsAcceptedAt,
+              }).onConflictDoNothing({ target: orders.mpPaymentId }).returning({ id: orders.id });
+
+              if (order) {
+                await tx.insert(orderItems).values({
+                  orderId: order.id,
+                  itemType: "FIXED_SUBSCRIPTION_INIT",
+                  referenceId: sub.id,
+                  titleSnapshot: "Renovación de horario fijo",
+                  quantity: 1,
+                  unitPriceArs: sub.recurringAmountArs,
+                  lineTotalArs: sub.recurringAmountArs,
+                });
+              }
+              return null;
+            }
           });
 
           const [student] = await db
@@ -274,7 +336,7 @@ export async function POST(request: Request) {
             .where(eq(users.id, sub.userId))
             .limit(1);
 
-          if (student) {
+          if (student && renewed) {
             await sendPackPurchaseWithSixHourPolicy({
               userId: student.id,
               fullName: student.fullName,
@@ -290,8 +352,18 @@ export async function POST(request: Request) {
           await db
             .update(fixedSubscriptions)
             .set({ status: "PAST_DUE_GRACE" })
-            .where(eq(fixedSubscriptions.id, sub.id));
+            .where(and(eq(fixedSubscriptions.id, sub.id), eq(fixedSubscriptions.status, "ACTIVE")));
         }
+      }
+    }
+
+    if (topic === "subscription_preapproval" || topic === "preapproval") {
+      const mandate = await getMpMandate(dataId);
+      if (mandate.status === "cancelled" || mandate.status === "paused") {
+        await db.update(fixedSubscriptions)
+          .set({ status: "CANCEL_SCHEDULED", cancelRequestedAt: new Date() })
+          .where(and(eq(fixedSubscriptions.mpPreapprovalId, mandate.id),
+            inArray(fixedSubscriptions.status, ["ACTIVE", "PAST_DUE_GRACE"])));
       }
     }
 

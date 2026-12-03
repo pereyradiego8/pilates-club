@@ -1,6 +1,8 @@
+import { transferReceiptPath } from "@/lib/transfer-receipt";
+import { canShowCatalogFixtures } from "@/lib/integration-env";
 import { TZDate } from "@date-fns/tz";
 import { addDays } from "date-fns";
-import { and, asc, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   addonVouchers,
@@ -13,6 +15,7 @@ import {
   fixedSubscriptions,
   notificationLogs,
   orders,
+  orderItems,
   packPlans,
   sessionLedger,
   userPacks,
@@ -21,10 +24,9 @@ import {
   weeklySchedules,
 } from "@/db/schema";
 import {
-  FALLBACK_CHECKOUT_ADDONS,
   FALLBACK_WEEKLY_FIXED_SLOTS,
 } from "@/lib/fallback-data";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 import { AR_TIMEZONE, toArgentinaTime } from "@/lib/timezone";
 import { getDemoState } from "@/server/demo/local-demo-store";
 import { getPublicSiteData, isDatabaseConfigured } from "./public-site";
@@ -104,10 +106,7 @@ export async function getBookingExplorerData() {
     };
   }
 
-  const supabase = await createSupabaseServerClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser();
 
   const now = new Date();
   const horizon = addDays(now, 21);
@@ -185,6 +184,8 @@ export async function getBookingExplorerData() {
         .where(
           and(
             eq(userPacks.userId, user.id),
+            or(isNull(userPacks.activatedAt), lte(userPacks.activatedAt, now)),
+            or(isNull(userPacks.expiresAt), gt(userPacks.expiresAt, now)),
             inArray(userPacks.status, ["ACTIVE", "PENDING_FIRST_USE"])
           )
         ),
@@ -254,10 +255,7 @@ export async function getBookingExplorerData() {
     disciplines: publicData.disciplines,
     coaches: publicData.coaches,
     packs: publicData.packs,
-    addons:
-      activeAddons.length > 0
-        ? activeAddons
-        : FALLBACK_CHECKOUT_ADDONS.filter((a) => a.isActive),
+    addons: activeAddons,
     terms: publicData.terms,
     sessions,
   };
@@ -323,10 +321,7 @@ export async function getAlumnaPortalData() {
     };
   }
 
-  const supabase = await createSupabaseServerClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser();
 
   if (!user) return null;
 
@@ -364,7 +359,11 @@ export async function getAlumnaPortalData() {
       .select({
         id: userPacks.id,
         packPlanId: userPacks.packPlanId,
-        packName: packPlans.name,
+        packName: sql<string>`coalesce(
+          (select oi.title_snapshot from order_items oi where oi.order_id = ${userPacks.orderId}
+            and oi.reference_id = ${userPacks.packPlanId} and oi.item_type in ('PACK_PLAN', 'SINGLE_CLASS')
+            order by oi.id limit 1), ${packPlans.name}
+        )`,
         sessionsInitial: userPacks.sessionsInitial,
         sessionsRemaining: userPacks.sessionsRemaining,
         activationTrigger: userPacks.activationTrigger,
@@ -383,7 +382,11 @@ export async function getAlumnaPortalData() {
         id: sessionLedger.id,
         createdAt: sessionLedger.createdAt,
         movementType: sessionLedger.movementType,
-        packName: packPlans.name,
+        packName: sql<string>`coalesce(
+          (select oi.title_snapshot from order_items oi where oi.order_id = ${userPacks.orderId}
+            and oi.reference_id = ${userPacks.packPlanId} and oi.item_type in ('PACK_PLAN', 'SINGLE_CLASS')
+            order by oi.id limit 1), ${packPlans.name}
+        )`,
         delta: sessionLedger.delta,
         balanceAfter: sessionLedger.balanceAfter,
         notes: sessionLedger.notes,
@@ -405,11 +408,12 @@ export async function getAlumnaPortalData() {
         voucherCode: addonVouchers.voucherCode,
         status: addonVouchers.status,
         expiresAt: addonVouchers.expiresAt,
-        addonTitle: checkoutAddons.title,
-        partnerName: checkoutAddons.partnerName,
+        addonTitle: orderItems.titleSnapshot,
+        partnerName: sql<string>`coalesce(${orderItems.metadata}->>'partnerName', ${checkoutAddons.partnerName})`,
       })
       .from(addonVouchers)
       .innerJoin(checkoutAddons, eq(addonVouchers.addonId, checkoutAddons.id))
+      .innerJoin(orderItems, eq(addonVouchers.orderItemId, orderItems.id))
       .where(eq(addonVouchers.userId, user.id))
       .orderBy(desc(addonVouchers.createdAt)),
     db
@@ -543,6 +547,7 @@ export async function getAlumnaPortalData() {
       paymentMethod: o.paymentMethod as "MERCADOPAGO" | "BANK_TRANSFER",
       paymentStatus: o.paymentStatus,
       termsVersion: o.termsVersion,
+      hasTransferReceipt: o.transferReceiptUrl === transferReceiptPath(o.id),
       createdAtIso: o.createdAt.toISOString(),
       paidAtIso: o.paidAt?.toISOString() ?? null,
     })),
@@ -556,13 +561,10 @@ export async function getAlumnaPortalData() {
     })),
     fixedSubscription: formattedSub,
     fixedEligiblePacks: publicData.packs.filter((p) => p.supportsFixedSchedule),
-    weeklyFixedOptions:
-      weeklySlotRows.length > 0
-        ? weeklySlotRows.map((w) => ({
-            ...w,
-            startTime: w.startTime.slice(0, 5),
-          }))
-        : FALLBACK_WEEKLY_FIXED_SLOTS,
+    weeklyFixedOptions: weeklySlotRows.map((w) => ({
+      ...w,
+      startTime: w.startTime.slice(0, 5),
+    })),
     terms: publicData.terms,
   };
 }
@@ -571,6 +573,7 @@ export async function getVoucherByCode(code: string) {
   const cleanCode = code.trim().toUpperCase();
 
   if (!isDatabaseConfigured()) {
+    if (!canShowCatalogFixtures()) return null;
     const demo = getDemoState();
     const found = demo.vouchers.find((v) => v.voucherCode === cleanCode);
     if (!found) return null;
@@ -579,10 +582,8 @@ export async function getVoucherByCode(code: string) {
       addonTitle: found.addonTitle,
       partnerName: found.partnerName,
       conditionsText: found.conditionsText,
-      studentName: found.studentName,
       status: found.status,
       expiresAtIso: found.expiresAt.toISOString(),
-      createdAtIso: found.createdAt.toISOString(),
     };
   }
 
@@ -591,24 +592,19 @@ export async function getVoucherByCode(code: string) {
       voucherCode: addonVouchers.voucherCode,
       status: addonVouchers.status,
       expiresAt: addonVouchers.expiresAt,
-      createdAt: addonVouchers.createdAt,
-      addonTitle: checkoutAddons.title,
-      partnerName: checkoutAddons.partnerName,
-      conditionsText: checkoutAddons.conditionsText,
-      studentName: users.fullName,
+      addonTitle: orderItems.titleSnapshot,
+      partnerName: sql<string>`coalesce(${orderItems.metadata}->>'partnerName', ${checkoutAddons.partnerName})`,
+      conditionsText: sql<string>`coalesce(${orderItems.metadata}->>'conditionsText', ${checkoutAddons.conditionsText})`,
     })
     .from(addonVouchers)
     .innerJoin(checkoutAddons, eq(addonVouchers.addonId, checkoutAddons.id))
-    .innerJoin(users, eq(addonVouchers.userId, users.id))
+      .innerJoin(orderItems, eq(addonVouchers.orderItemId, orderItems.id))
     .where(eq(addonVouchers.voucherCode, cleanCode))
     .limit(1);
 
   if (!row) return null;
-  return {
-    ...row,
-    expiresAtIso: row.expiresAt.toISOString(),
-    createdAtIso: row.createdAt.toISOString(),
-  };
+  const { expiresAt, ...publicVoucher } = row;
+  return { ...publicVoucher, expiresAtIso: expiresAt.toISOString() };
 }
 
 export async function getAdminDailyOperationsData(dateStringAR?: string) {
@@ -636,6 +632,7 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
         startsAtIso: s.startsAt.toISOString(),
         capacityTotal: s.capacityTotal,
         seatsOccupied: s.seatsOccupied,
+        status: "SCHEDULED" as const,
         attendees: demo.bookings
           .filter(
             (b) =>
@@ -654,18 +651,6 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
       isLiveDb: false,
       selectedDateAR: targetStr,
       sessions: daySessions,
-      students: [
-        {
-          id: demo.profile.id,
-          fullName: demo.profile.fullName,
-          email: demo.profile.email,
-          phoneE164: demo.profile.phoneE164,
-          activeSessionsRemaining: demo.userPacks.reduce(
-            (s, p) => s + p.sessionsRemaining,
-            0
-          ),
-        },
-      ],
       vouchers: demo.vouchers.map((v) => ({
         id: v.id,
         voucherCode: v.voucherCode,
@@ -675,6 +660,7 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
         status: v.status,
         expiresAtIso: v.expiresAt.toISOString(),
       })),
+      paymentsInReview: [],
       pendingTransferOrders: demo.orders
         .filter((o) => o.paymentStatus === "UNDER_REVIEW")
         .map((o) => ({
@@ -689,10 +675,9 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
 
   const [
     sessionsRows,
-    allStudents,
-    activePackBalances,
     voucherRows,
     pendingTransfers,
+    paymentsInReview,
   ] = await Promise.all([
     db
       .select({
@@ -702,6 +687,7 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
         startsAt: classSessions.startsAt,
         capacityTotal: classSessions.capacityTotal,
         seatsOccupied: classSessions.seatsOccupied,
+        status: classSessions.status,
       })
       .from(classSessions)
       .innerJoin(disciplines, eq(classSessions.disciplineId, disciplines.id))
@@ -715,35 +701,17 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
       .orderBy(asc(classSessions.startsAt)),
     db
       .select({
-        id: users.id,
-        fullName: users.fullName,
-        email: users.email,
-        phoneE164: users.phoneE164,
-      })
-      .from(users)
-      .where(eq(users.role, "ALUMNA"))
-      .orderBy(asc(users.fullName))
-      .limit(100),
-    db
-      .select({
-        userId: userPacks.userId,
-        rem: sql<number>`COALESCE(SUM(${userPacks.sessionsRemaining}), 0)::int`,
-      })
-      .from(userPacks)
-      .where(inArray(userPacks.status, ["ACTIVE", "PENDING_FIRST_USE"]))
-      .groupBy(userPacks.userId),
-    db
-      .select({
         id: addonVouchers.id,
         voucherCode: addonVouchers.voucherCode,
         status: addonVouchers.status,
         expiresAt: addonVouchers.expiresAt,
-        addonTitle: checkoutAddons.title,
-        partnerName: checkoutAddons.partnerName,
+        addonTitle: orderItems.titleSnapshot,
+        partnerName: sql<string>`coalesce(${orderItems.metadata}->>'partnerName', ${checkoutAddons.partnerName})`,
         studentName: users.fullName,
       })
       .from(addonVouchers)
       .innerJoin(checkoutAddons, eq(addonVouchers.addonId, checkoutAddons.id))
+      .innerJoin(orderItems, eq(addonVouchers.orderItemId, orderItems.id))
       .innerJoin(users, eq(addonVouchers.userId, users.id))
       .orderBy(desc(addonVouchers.createdAt))
       .limit(40),
@@ -757,8 +725,18 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
       })
       .from(orders)
       .innerJoin(users, eq(orders.userId, users.id))
-      .where(eq(orders.paymentStatus, "UNDER_REVIEW"))
+      .where(and(eq(orders.paymentMethod, "BANK_TRANSFER"), eq(orders.paymentStatus, "UNDER_REVIEW")))
       .orderBy(desc(orders.createdAt)),
+    db.select({
+      id: orders.id,
+      orderNumber: orders.orderNumber,
+      totalArs: orders.totalArs,
+      mpPaymentId: orders.mpPaymentId,
+      paymentStatus: orders.paymentStatus,
+      studentName: users.fullName,
+    }).from(orders).innerJoin(users, eq(orders.userId, users.id))
+      .where(inArray(orders.paymentStatus, ["COUPON_PAYMENT_REVIEW", "FIXED_PAYMENT_REVIEW"]))
+      .orderBy(desc(orders.paidAt)),
   ]);
 
   const sessionIds = sessionsRows.map((s) => s.id);
@@ -777,8 +755,6 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
           .where(inArray(bookings.classSessionId, sessionIds))
       : [];
 
-  const balanceMap = new Map(activePackBalances.map((b) => [b.userId, b.rem]));
-
   return {
     isLiveDb: true,
     selectedDateAR: targetStr,
@@ -789,22 +765,17 @@ export async function getAdminDailyOperationsData(dateStringAR?: string) {
       startsAtIso: s.startsAt.toISOString(),
       capacityTotal: s.capacityTotal,
       seatsOccupied: s.seatsOccupied,
+      status: s.status,
       attendees: attendeesRows.filter(
         (a) =>
           a.classSessionId === s.id && a.status !== "CANCELLED_EARLY_RECOVERED"
       ),
     })),
-    students: allStudents.map((st) => ({
-      id: st.id,
-      fullName: st.fullName,
-      email: st.email,
-      phoneE164: st.phoneE164 ?? "",
-      activeSessionsRemaining: balanceMap.get(st.id) ?? 0,
-    })),
     vouchers: voucherRows.map((v) => ({
       ...v,
       expiresAtIso: v.expiresAt.toISOString(),
     })),
+    paymentsInReview,
     pendingTransferOrders: pendingTransfers.map((p) => ({
       ...p,
       transferReference: p.transferReference ?? "",
@@ -862,7 +833,7 @@ export async function getAdminAutomationsMonitorData() {
     db
       .select()
       .from(notificationLogs)
-      .orderBy(desc(notificationLogs.sentAt))
+      .orderBy(sql`case when ${notificationLogs.status} IN ('QUEUED', 'RETRY_PENDING') then 0 else 1 end`, desc(notificationLogs.sentAt))
       .limit(50),
   ]);
 
@@ -885,6 +856,8 @@ export async function getAdminAutomationsMonitorData() {
           n.templateKey
       ),
       status: n.status,
+      attempts: Number((n.payload as Record<string, unknown>)?.attempts ?? 0),
+      nextAttemptAt: (n.payload as { nextAttemptAt?: string } | null)?.nextAttemptAt,
       sentAtIso: n.sentAt.toISOString(),
     })),
   };

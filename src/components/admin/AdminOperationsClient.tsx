@@ -1,17 +1,21 @@
 "use client";
 
+import { transferReceiptPath } from "@/lib/transfer-receipt";
+import { voucherStatusLabel } from "@/lib/vouchers";
+
 import { useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Check, Gift, Search, UserX } from "lucide-react";
+import { Check, Gift, UserX } from "lucide-react";
 import { formatCurrencyARS, formatDateAR, formatTimeAR } from "@/lib/timezone";
 import {
-  adminManualSessionAdjustmentAction,
   markBookingAttendanceAction,
 } from "@/server/actions/bookings";
 import {
   approveBankTransferOrderAction,
+  rejectBankTransferOrderAction,
   markVoucherRedeemedAction,
+  reconcileReviewedPaymentRefundAction,
 } from "@/server/actions/module4";
 
 interface AdminOperationsProps {
@@ -30,13 +34,6 @@ interface AdminOperationsProps {
       status: string;
     }>;
   }>;
-  students: Array<{
-    id: string;
-    fullName: string;
-    email: string;
-    phoneE164: string;
-    activeSessionsRemaining: number;
-  }>;
   vouchers: Array<{
     id: string;
     voucherCode: string;
@@ -45,6 +42,9 @@ interface AdminOperationsProps {
     studentName: string;
     status: string;
     expiresAtIso: string;
+  }>;
+  paymentsInReview: Array<{
+    id: string; orderNumber: number; studentName: string; totalArs: number; mpPaymentId: string | null; paymentStatus: string;
   }>;
   pendingTransferOrders: Array<{
     id: string;
@@ -58,23 +58,13 @@ interface AdminOperationsProps {
 export function AdminOperationsClient({
   selectedDateAR,
   sessions,
-  students,
   vouchers,
   pendingTransferOrders,
+  paymentsInReview,
 }: AdminOperationsProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
-  const [query, setQuery] = useState("");
-  const [adjustUserId, setAdjustUserId] = useState(students[0]?.id ?? "");
-  const [adjustDelta, setAdjustDelta] = useState(1);
-  const [adjustReason, setAdjustReason] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
-
-  const filteredStudents = students.filter(
-    (s) =>
-      s.fullName.toLowerCase().includes(query.toLowerCase()) ||
-      s.email.toLowerCase().includes(query.toLowerCase())
-  );
 
   return (
     <div className="space-y-10">
@@ -93,9 +83,11 @@ export function AdminOperationsClient({
           <input
             type="date"
             value={selectedDateAR}
-            onChange={(e) =>
-              router.push(`/admin/operacion?fecha=${e.target.value}`)
-            }
+            onChange={(e) => {
+              const params = new URLSearchParams(window.location.search);
+              params.set("fecha", e.target.value);
+              router.push(`/admin/operacion?${params}`);
+            }}
             className="rounded-xl border border-border bg-surface px-3.5 py-2 text-xs"
           />
         </div>
@@ -105,6 +97,31 @@ export function AdminOperationsClient({
         <div className="rounded-editorial border border-border bg-surface px-4 py-3 text-sm text-ink shadow-card">
           {feedback}
         </div>
+      )}
+
+      {paymentsInReview.length > 0 && (
+        <section className="card-editorial space-y-3 p-6">
+          <h2 className="text-xl font-serif">Pagos tardíos en revisión</h2>
+          <p className="text-sm">Buscá el pago por su ID en Mercado Pago, realizá la devolución total y verificála acá.</p>
+          <ul className="space-y-2">
+            {paymentsInReview.map((order) => (
+              <li key={order.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border p-3">
+                <div className="text-sm">
+                  <p>Orden #{order.orderNumber} · {order.studentName} · {formatCurrencyARS(order.totalArs)}</p>
+                  <p>{order.paymentStatus === "FIXED_PAYMENT_REVIEW" ? "Renovación de abono dado de baja o vencido" : "Cupón sin usos disponibles"}</p>
+                  <p>Pago Mercado Pago #{order.mpPaymentId}</p>
+                </div>
+                <button type="button" className="btn-secondary" disabled={isPending} onClick={() =>
+                  startTransition(async () => {
+                    const result = await reconcileReviewedPaymentRefundAction(order.id);
+                    setFeedback(result.ok ? "Devolución verificada." : result.error);
+                    if (result.ok) router.refresh();
+                  })
+                }>Verificar devolución</button>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
       {/* TRANSFERENCIAS EXCEPCIONALES PENDIENTES (SOLO SI SE HABILITÓ EN ALGÚN PACK) */}
@@ -121,26 +138,43 @@ export function AdminOperationsClient({
               >
                 <div>
                   <strong>Orden #{ord.orderNumber}</strong> · {ord.studentName} ·{" "}
-                  {formatCurrencyARS(ord.totalArs)} · Ref:{" "}
-                  <code>{ord.transferReference}</code>
+                  {formatCurrencyARS(ord.totalArs)}{" "}
+                  {ord.transferReference === transferReceiptPath(ord.id) ? (
+                    <a href={transferReceiptPath(ord.id)} className="underline">Descargar comprobante</a>
+                  ) : ord.transferReference && <code>Ref: {ord.transferReference}</code>}
                 </div>
-                <button
-                  type="button"
-                  disabled={isPending}
-                  onClick={() =>
-                    startTransition(async () => {
-                      const res = await approveBankTransferOrderAction(ord.id);
-                      setFeedback(
-                        res.ok
-                          ? `Orden #${ord.orderNumber} aprobada y sesiones acreditadas.`
-                          : res.error
-                      );
-                    })
-                  }
-                  className="btn-primary !min-h-[34px] !px-4 text-xs"
-                >
-                  Aprobar y acreditar pack
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={isPending}
+                    onClick={() => startTransition(async () => {
+                      const result = await rejectBankTransferOrderAction(ord.id);
+                      setFeedback(result.ok ? `Transferencia #${ord.orderNumber} rechazada.` : result.error);
+                      if (result.ok) router.refresh();
+                    })}
+                    className="btn-secondary !min-h-[34px] !px-4 text-xs"
+                  >
+                    Rechazar transferencia
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isPending}
+                    onClick={() =>
+                      startTransition(async () => {
+                        const res = await approveBankTransferOrderAction(ord.id);
+                        setFeedback(
+                          res.ok
+                            ? `Orden #${ord.orderNumber} aprobada y sesiones acreditadas.`
+                            : res.error
+                        );
+                        if (res.ok) router.refresh();
+                      })
+                    }
+                    className="btn-primary !min-h-[34px] !px-4 text-xs"
+                  >
+                    Aprobar y acreditar pack
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -285,9 +319,9 @@ export function AdminOperationsClient({
                   >
                     Ver comprobante
                   </Link>
-                  {v.status === "REDEEMED" ? (
+                  {voucherStatusLabel(v.status, v.expiresAtIso) !== "Disponible" ? (
                     <span className="rounded-pill bg-canvas border border-border px-3 py-1 font-semibold text-ink-muted">
-                      Canjeado
+                      {voucherStatusLabel(v.status, v.expiresAtIso)}
                     </span>
                   ) : (
                     <button
@@ -295,10 +329,8 @@ export function AdminOperationsClient({
                       disabled={isPending}
                       onClick={() =>
                         startTransition(async () => {
-                          await markVoucherRedeemedAction(v.id);
-                          setFeedback(
-                            `Voucher ${v.voucherCode} marcado como canjeado.`
-                          );
+                          const result = await markVoucherRedeemedAction(v.id);
+                          setFeedback(result.ok ? `Voucher ${v.voucherCode} canjeado.` : result.error);
                         })
                       }
                       className="btn-secondary !min-h-[34px] !px-3.5 text-xs"
@@ -313,102 +345,6 @@ export function AdminOperationsClient({
         )}
       </section>
 
-      {/* 3. DIRECTORIO Y AJUSTES */}
-      <div className="grid gap-6 lg:grid-cols-12">
-        <section className="lg:col-span-7 card-editorial p-6 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="text-2xl font-serif">Directorio de Alumnas</h2>
-            <div className="relative">
-              <Search className="h-3.5 w-3.5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Buscar por nombre o email..."
-                className="rounded-pill border border-border bg-canvas/50 pl-8 pr-3.5 py-1.5 text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="divide-y divide-border max-h-72 overflow-y-auto text-xs">
-            {filteredStudents.map((st) => (
-              <div
-                key={st.id}
-                className="py-2.5 flex items-center justify-between gap-3"
-              >
-                <div>
-                  <p className="font-semibold text-ink">{st.fullName}</p>
-                  <p className="text-ink-muted">
-                    {st.email} {st.phoneE164 ? `· ${st.phoneE164}` : ""}
-                  </p>
-                </div>
-                <span className="rounded-pill bg-status-availableBg text-status-available px-3 py-1 font-semibold">
-                  {st.activeSessionsRemaining} sesiones a favor
-                </span>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <section className="lg:col-span-5 card-editorial p-6 space-y-4">
-          <h2 className="text-2xl font-serif">
-            Ajuste Excepcional de Sesiones
-          </h2>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              startTransition(async () => {
-                const res = await adminManualSessionAdjustmentAction({
-                  userId: adjustUserId,
-                  deltaSessions: adjustDelta,
-                  reason: adjustReason,
-                });
-                if (res.ok) setAdjustReason("");
-                setFeedback(
-                  res.ok
-                    ? "Ajuste registrado en el libro mayor de sesiones."
-                    : res.error
-                );
-              });
-            }}
-            className="space-y-3"
-          >
-            <select
-              value={adjustUserId}
-              onChange={(e) => setAdjustUserId(e.target.value)}
-              className="w-full rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
-            >
-              {students.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.fullName} ({s.email})
-                </option>
-              ))}
-            </select>
-
-            <input
-              type="number"
-              value={adjustDelta}
-              onChange={(e) => setAdjustDelta(Number(e.target.value))}
-              className="w-full rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
-            />
-
-            <input
-              required
-              value={adjustReason}
-              onChange={(e) => setAdjustReason(e.target.value)}
-              placeholder="Motivo obligatorio (ej. Cortesía certificado médico)"
-              className="w-full rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
-            />
-
-            <button
-              type="submit"
-              disabled={isPending}
-              className="btn-secondary w-full !min-h-[40px] text-xs"
-            >
-              Aplicar ajuste auditado
-            </button>
-          </form>
-        </section>
-      </div>
     </div>
   );
 }

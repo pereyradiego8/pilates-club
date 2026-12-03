@@ -2,7 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { Gift, Tag } from "lucide-react";
-import { formatCurrencyARS } from "@/lib/timezone";
+import { formatDateAR, formatCurrencyARS } from "@/lib/timezone";
 import {
   saveEventAction,
   savePackPlanAction,
@@ -41,6 +41,10 @@ export function AdminCommercialManager({
     partnerName: string;
     priceArs: number;
     voucherValidityDays: number;
+    description: string;
+    conditionsText: string;
+    imageUrl: string | null;
+    partnerNotifyEmail?: string | null;
     isActive: boolean;
   }>;
   coupons: Array<{
@@ -57,7 +61,12 @@ export function AdminCommercialManager({
     id: string;
     title: string;
     eventType: string;
-    coachName: string;
+    coachName?: string;
+    coachId?: string | null;
+    description: string;
+    startsAt: Date | string;
+    endsAt: Date | string;
+    coverImageUrl: string | null;
     priceArs: number;
     capacityTotal: number;
     seatsSold: number;
@@ -66,6 +75,14 @@ export function AdminCommercialManager({
   coaches: Array<{ id: string; name: string }>;
 }) {
   const [isPending, startTransition] = useTransition();
+  const [packEditing, setPackEditing] = useState<{ id: string; fixedWeeklySlots: number | null }>();
+  const [addonEditing, setAddonEditing] = useState<{ id: string }>();
+  const [eventEditing, setEventEditing] = useState<{ id: string; seatsSold: number }>();
+  const [packValidity, setPackValidity] = useState(30);
+  const [packSlots, setPackSlots] = useState<number>();
+  const [addonValidity, setAddonValidity] = useState(45);
+  const [evDuration, setEvDuration] = useState(90);
+  const [evImage, setEvImage] = useState("");
   const [message, setMessage] = useState<string | null>(null);
 
   // Pack form
@@ -96,7 +113,9 @@ export function AdminCommercialManager({
   );
   const [couponVal, setCouponVal] = useState(10);
   const [couponMin, setCouponMin] = useState(0);
-  const [couponMaxUses, setCouponMaxUses] = useState(50);
+  const [couponMaxUses, setCouponMaxUses] = useState("50");
+  const [couponStart, setCouponStart] = useState("");
+  const [couponEnd, setCouponEnd] = useState("");
 
   // Event form
   const [evTitle, setEvTitle] = useState("");
@@ -109,6 +128,7 @@ export function AdminCommercialManager({
   const [evTime, setEvTime] = useState("11:00");
   const [evPrice, setEvPrice] = useState(32000);
   const [evCap, setEvCap] = useState(8);
+  const [evSeatsSold, setEvSeatsSold] = useState(0);
 
   return (
     <div className="space-y-10">
@@ -146,6 +166,13 @@ export function AdminCommercialManager({
                 <span className="text-[11px] uppercase tracking-wider text-ink-muted">
                   {a.partnerName}
                 </span>
+                <button type="button" className="btn-secondary text-xs" aria-label={`Editar ${a.title}`} onClick={() => {
+                    setAddonEditing(a);
+                    setAddonTitle(a.title); setAddonPartner(a.partnerName); setAddonPrice(a.priceArs);
+                    setAddonDesc(a.description); setAddonCond(a.conditionsText); setAddonImg(a.imageUrl ?? "");
+                    setAddonEmail(a.partnerNotifyEmail ?? ""); setAddonValidity(a.voucherValidityDays);
+                    document.getElementById("addon-editor")?.scrollIntoView({ block: "center" });
+                }}>Editar</button>
                 <button
                   type="button"
                   onClick={() =>
@@ -177,11 +204,12 @@ export function AdminCommercialManager({
           ))}
         </div>
 
-        <form
+        <form id="addon-editor"
           onSubmit={(e) => {
             e.preventDefault();
             startTransition(async () => {
               const res = await saveCheckoutAddonAction({
+                id: addonEditing?.id,
                 title: addonTitle,
                 partnerName: addonPartner,
                 priceArs: addonPrice,
@@ -189,16 +217,17 @@ export function AdminCommercialManager({
                 conditionsText: addonCond,
                 partnerNotifyEmail: addonEmail,
                 imageUrl: addonImg,
-                voucherValidityDays: 45,
+                voucherValidityDays: addonValidity,
               });
               if (res.ok) {
+                setAddonEditing(undefined);
                 setAddonTitle("");
                 setAddonDesc("");
                 setAddonImg("");
               }
               setMessage(
                 res.ok
-                  ? "Nuevo Extra / Upsell publicado en el Checkout."
+                  ? "Extra guardado correctamente."
                   : res.error
               );
             });
@@ -254,12 +283,20 @@ export function AdminCommercialManager({
             placeholder="Condiciones impresas en el voucher"
             className="rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
           />
+          <label className="text-xs">Vigencia del voucher (días)
+            <input type="number" min={7} value={addonValidity} onChange={(e) => setAddonValidity(Number(e.target.value))}
+              className="block w-full rounded-xl border border-border px-3 py-2 text-xs" />
+          </label>
+          {addonEditing && <button type="button" className="btn-secondary text-xs" onClick={() => {
+            setAddonEditing(undefined); setAddonTitle(""); setAddonDesc(""); setAddonImg(""); setAddonValidity(45);
+          }}>Cancelar edición</button>}
           <button
             type="submit"
             disabled={isPending}
             className="btn-primary !min-h-[40px] text-xs"
           >
-            Agregar Extra al Checkout
+
+            {addonEditing ? "Guardar cambios" : "Agregar Extra al Checkout"}
           </button>
         </form>
       </section>
@@ -318,7 +355,9 @@ export function AdminCommercialManager({
                 discountType: couponType,
                 discountValue: couponVal,
                 minOrderArs: couponMin,
-                maxUsesTotal: couponMaxUses,
+                maxUsesTotal: couponMaxUses || undefined,
+                validFromDate: couponStart || undefined,
+                validUntilDate: couponEnd || undefined,
               });
               if (res.ok) setCouponCode("");
               setMessage(
@@ -362,6 +401,15 @@ export function AdminCommercialManager({
             placeholder="Mínimo ARS"
             className="rounded-xl border border-border bg-canvas/50 px-3 py-2 text-xs"
           />
+          <label className="text-xs">Vigente desde
+            <input type="date" className="block w-full rounded border border-border p-2" value={couponStart} onChange={(e) => setCouponStart(e.target.value)} />
+          </label>
+          <label className="text-xs">Vigente hasta
+            <input type="date" className="block w-full rounded border border-border p-2" min={couponStart || undefined} value={couponEnd} onChange={(e) => setCouponEnd(e.target.value)} />
+          </label>
+          <label className="text-xs">Tope total de usos
+            <input type="number" min={1} className="block w-full rounded border border-border p-2" value={couponMaxUses} onChange={(e) => setCouponMaxUses(e.target.value)} />
+          </label>
           <button
             type="submit"
             disabled={isPending}
@@ -383,6 +431,14 @@ export function AdminCommercialManager({
             >
               <div className="flex items-center justify-between">
                 <span className="font-serif text-xl">{p.name}</span>
+                <button type="button" className="btn-secondary text-xs" aria-label={`Editar ${p.name}`} onClick={() => {
+                    setPackEditing(p);
+                    setPackName(p.name); setPackSessions(p.sessionsCount); setPackPrice(p.priceArs);
+                    setPackTrigger(p.activationTrigger); setPackFixed(p.supportsFixedSchedule);
+                    setPackTransfer(Boolean(p.allowBankTransfer)); setPackValidity(p.validityDays);
+                    setPackSlots(p.fixedWeeklySlots ?? undefined);
+                    document.getElementById("pack-editor")?.scrollIntoView({ block: "center" });
+                }}>Editar</button>
                 <button
                   type="button"
                   onClick={() =>
@@ -417,23 +473,24 @@ export function AdminCommercialManager({
           ))}
         </div>
 
-        <form
+        <form id="pack-editor"
           onSubmit={(e) => {
             e.preventDefault();
             startTransition(async () => {
               const res = await savePackPlanAction({
+                id: packEditing?.id,
                 name: packName,
                 sessionsCount: packSessions,
                 priceArs: packPrice,
-                validityDays: 30,
+                validityDays: packValidity,
                 activationTrigger: packTrigger,
                 supportsFixedSchedule: packFixed,
                 fixedWeeklySlots: packFixed
-                  ? Math.max(1, Math.floor(packSessions / 4))
+                  ? (packSlots ?? Math.max(1, Math.floor(packSessions / 4)))
                   : undefined,
                 allowBankTransfer: packTransfer,
               });
-              if (res.ok) setPackName("");
+              if (res.ok) { setPackEditing(undefined); setPackName(""); setPackValidity(30); setPackSlots(undefined); }
               setMessage(
                 res.ok ? "Pack guardado correctamente." : res.error
               );
@@ -497,12 +554,24 @@ export function AdminCommercialManager({
             Habilitar pago opcional por transferencia (con comprobante)
           </label>
 
+          <label className="text-xs">Vigencia del pack (días)
+            <input type="number" min={1} value={packValidity} onChange={(e) => setPackValidity(Number(e.target.value))}
+              className="block w-full rounded-xl border border-border px-3 py-2 text-xs" />
+          </label>
+          {packFixed && <label className="text-xs">Horarios fijos por semana
+            <input type="number" min={1} value={packSlots ?? Math.max(1, Math.floor(packSessions / 4))} onChange={(e) => setPackSlots(Number(e.target.value))}
+              className="block w-full rounded-xl border border-border px-3 py-2 text-xs" />
+          </label>}
+          {packEditing && <button type="button" className="btn-secondary text-xs" onClick={() => {
+            setPackEditing(undefined); setPackName(""); setPackValidity(30); setPackSlots(undefined);
+          }}>Cancelar edición</button>}
           <button
             type="submit"
             disabled={isPending}
             className="btn-secondary !min-h-[40px] text-xs"
           >
-            Crear nuevo pack
+
+            {packEditing ? "Guardar cambios" : "Crear nuevo pack"}
           </button>
         </form>
       </section>
@@ -524,6 +593,15 @@ export function AdminCommercialManager({
                   <span className="text-[11px] uppercase tracking-wider text-ink-muted">
                     {ev.eventType}
                   </span>
+                <button type="button" className="btn-secondary text-xs" aria-label={`Editar ${ev.title}`} onClick={() => {
+                    setEventEditing(ev);
+                    setEvSeatsSold(ev.seatsSold);
+                    setEvTitle(ev.title); setEvType(ev.eventType as typeof evType); setEvDesc(ev.description);
+                    setEvCoachId(ev.coachId ?? ""); setEvDate(formatDateAR(ev.startsAt, "yyyy-MM-dd")); setEvTime(formatDateAR(ev.startsAt, "HH:mm"));
+                    setEvPrice(ev.priceArs); setEvCap(ev.capacityTotal); setEvImage(ev.coverImageUrl ?? "");
+                    setEvDuration(Math.round((new Date(ev.endsAt).getTime() - new Date(ev.startsAt).getTime()) / 60000));
+                    document.getElementById("event-editor")?.scrollIntoView({ block: "center" });
+                }}>Editar</button>
                   <span
                     className={`rounded-pill px-2.5 py-0.5 text-[11px] font-semibold ${
                       soldOut
@@ -560,28 +638,32 @@ export function AdminCommercialManager({
           })}
         </div>
 
-        <form
+        <form id="event-editor"
           onSubmit={(e) => {
             e.preventDefault();
             startTransition(async () => {
               const res = await saveEventAction({
+                id: eventEditing?.id,
                 title: evTitle,
                 eventType: evType,
                 description: evDesc,
                 coachId: evCoachId,
                 dateAR: evDate,
                 startTimeAR: evTime,
-                durationMinutes: 90,
+                durationMinutes: evDuration,
+                coverImageUrl: evImage,
                 priceArs: evPrice,
                 capacityTotal: evCap,
-                seatsSold: 0,
+                seatsSold: eventEditing && evSeatsSold !== eventEditing.seatsSold ? evSeatsSold : undefined,
+                expectedSeatsSold: eventEditing?.seatsSold,
               });
               if (res.ok) {
+                setEventEditing(undefined);
                 setEvTitle("");
                 setEvDesc("");
               }
               setMessage(
-                res.ok ? "Evento publicado en la Home." : res.error
+                res.ok ? "Evento guardado correctamente." : res.error
               );
             });
           }}
@@ -654,6 +736,21 @@ export function AdminCommercialManager({
             placeholder="Cupo máximo"
             className="rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
           />
+          {eventEditing && (
+            <label className="text-xs">
+              Inscriptas confirmadas
+              <input
+                type="number"
+                required
+                min={0}
+                max={evCap}
+                step={1}
+                value={evSeatsSold}
+                onChange={(e) => setEvSeatsSold(Number(e.target.value))}
+                className="block w-full rounded-xl border border-border px-3 py-2 text-xs"
+              />
+            </label>
+          )}
           <textarea
             required
             rows={2}
@@ -662,12 +759,24 @@ export function AdminCommercialManager({
             placeholder="Descripción del encuentro"
             className="rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs sm:col-span-3"
           />
+          <label className="text-xs">Duración (minutos)
+            <input type="number" min={30} value={evDuration} onChange={(e) => setEvDuration(Number(e.target.value))}
+              className="block w-full rounded-xl border border-border px-3 py-2 text-xs" />
+          </label>
+          <label className="text-xs">URL de la foto del evento
+            <input type="text" value={evImage} onChange={(e) => setEvImage(e.target.value)}
+              className="block w-full rounded-xl border border-border px-3 py-2 text-xs" />
+          </label>
+          {eventEditing && <button type="button" className="btn-secondary text-xs" onClick={() => {
+            setEventEditing(undefined); setEvTitle(""); setEvDesc(""); setEvDuration(90); setEvImage("");
+          }}>Cancelar edición</button>}
           <button
             type="submit"
             disabled={isPending}
             className="btn-secondary !min-h-[40px] text-xs"
           >
-            Publicar evento
+
+            {eventEditing ? "Guardar cambios" : "Publicar evento"}
           </button>
         </form>
       </section>

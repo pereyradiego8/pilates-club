@@ -1,5 +1,6 @@
 "use client";
 
+import { notificationStatusLabel } from "@/lib/notification-status";
 import { useState, useTransition } from "react";
 import { BellRing, Play, Repeat } from "lucide-react";
 import { formatCurrencyARS, formatDateAR } from "@/lib/timezone";
@@ -29,6 +30,8 @@ export function AdminAutomationsClient({
     previewText: string;
     status: string;
     sentAtIso: string;
+    attempts?: number;
+    nextAttemptAt?: string;
   }>;
 }) {
   const [isPending, startTransition] = useTransition();
@@ -165,6 +168,11 @@ export function AdminAutomationsClient({
                   </span>
                 </div>
 
+                <p className="text-ink">
+                  {notificationStatusLabel[n.status] ?? n.status}
+                  {n.attempts ? ` · Intentos: ${n.attempts}` : ""}
+                  {n.nextAttemptAt && ` · Próximo intento desde ${formatDateAR(n.nextAttemptAt, "d MMM HH:mm")}`}
+                </p>
                 <p className="whitespace-pre-line text-ink-muted leading-relaxed bg-surface rounded-lg border border-border/70 p-3">
                   {n.previewText}
                 </p>

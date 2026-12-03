@@ -1,3 +1,4 @@
+import { DeferredEditorialImage } from "./EditorialImage";
 import Link from "next/link";
 import { CalendarDays } from "lucide-react";
 
@@ -13,7 +14,10 @@ export interface PublicCoach {
 
 export function CoachesSection({ coaches }: { coaches: PublicCoach[] }) {
   return (
-    <section id="coaches" className="py-16 sm:py-24 px-5 sm:px-8 max-w-6xl mx-auto space-y-10">
+    <section
+      id="coaches"
+      className="py-16 sm:py-24 px-5 sm:px-8 max-w-6xl mx-auto space-y-10"
+    >
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-2 max-w-xl">
           <p className="text-xs uppercase tracking-[0.2em] text-ink-muted">
@@ -22,7 +26,8 @@ export function CoachesSection({ coaches }: { coaches: PublicCoach[] }) {
           <h2 className="text-3xl sm:text-5xl font-serif">Elegí tu Coach</h2>
         </div>
         <p className="text-sm text-ink-muted max-w-md">
-          Conocé a cada Coach del estudio y accedé directo a los días y horarios en los que dicta clases.
+          Conocé a cada Coach del estudio y accedé directo a los días y horarios
+          en los que dicta clases.
         </p>
       </div>
 
@@ -33,11 +38,12 @@ export function CoachesSection({ coaches }: { coaches: PublicCoach[] }) {
             className="card-editorial overflow-hidden flex flex-col justify-between"
           >
             <div>
-              <div className="aspect-[4/5] overflow-hidden bg-canvas">
-                <img
+              <div className="relative aspect-[4/5] overflow-hidden bg-canvas">
+                <DeferredEditorialImage
+                  sizes="(min-width: 1152px) 270px, (min-width: 1024px) 25vw, (min-width: 640px) 50vw, calc(100vw - 40px)"
                   src={coach.photoUrl}
                   alt={`Coach ${coach.name}`}
-                  className="h-full w-full object-cover"
+                  className="object-cover"
                 />
               </div>
 
@@ -49,22 +55,27 @@ export function CoachesSection({ coaches }: { coaches: PublicCoach[] }) {
                   <h3 className="text-2xl font-serif mt-0.5">{coach.name}</h3>
                 </div>
 
-                {coach.specialties.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {coach.specialties.map((sp) => (
-                      <span
-                        key={sp}
-                        className="rounded-pill bg-canvas border border-border px-2.5 py-0.5 text-[11px] text-ink-muted"
-                      >
-                        {sp}
-                      </span>
-                    ))}
-                  </div>
-                )}
+                <details className="text-sm">
+                  <summary className="cursor-pointer py-2 font-medium">
+                    Ver info
+                  </summary>
+                  {coach.specialties.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {coach.specialties.map((sp) => (
+                        <span
+                          key={sp}
+                          className="rounded-pill bg-canvas border border-border px-2.5 py-0.5 text-[11px] text-ink-muted"
+                        >
+                          {sp}
+                        </span>
+                      ))}
+                    </div>
+                  )}
 
-                <p className="text-xs sm:text-sm text-ink-muted leading-relaxed">
-                  {coach.bio}
-                </p>
+                  <p className="text-xs sm:text-sm text-ink-muted leading-relaxed">
+                    {coach.bio}
+                  </p>
+                </details>
               </div>
             </div>
 

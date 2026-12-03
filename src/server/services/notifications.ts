@@ -1,6 +1,9 @@
+import { and, asc, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
+import { recoverableNotificationTemplates } from "@/lib/notification-status";
+import { integrationMode, providerSetting } from "@/lib/integration-env";
 import { Resend } from "resend";
-import { db } from "@/db";
-import { notificationLogs } from "@/db/schema";
+import { db, type DbTransaction } from "@/db";
+import { notificationLogs, users, webhookEvents } from "@/db/schema";
 import { formatCurrencyARS, formatDateAR, formatTimeAR } from "@/lib/timezone";
 import { getDemoState } from "@/server/demo/local-demo-store";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
@@ -21,17 +24,19 @@ interface DispatchOmnichannelParams {
   recipientEmail: string;
   recipientPhoneE164?: string | null;
   whatsappOptIn: boolean;
+  requireProviderDelivery?: boolean;
   requiresOptIn: boolean; // True en recordatorios periódicos; si optIn=false salta a Email
   templateKey: NotificationTemplateKey;
   dedupKey: string;
   subject: string;
   whatsappBody: string;
   emailHtmlBody: string;
+  expiresAt?: string;
 }
 
 function hasLiveWhatsAppConfig(): boolean {
-  const token = process.env.WHATSAPP_ACCESS_TOKEN;
-  const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const token = providerSetting("WHATSAPP", "WHATSAPP_ACCESS_TOKEN");
+  const phoneId = providerSetting("WHATSAPP", "WHATSAPP_PHONE_NUMBER_ID");
   return Boolean(
     token &&
       phoneId &&
@@ -41,7 +46,7 @@ function hasLiveWhatsAppConfig(): boolean {
 }
 
 function hasLiveResendConfig(): boolean {
-  const key = process.env.RESEND_API_KEY;
+  const key = providerSetting("EMAIL", "RESEND_API_KEY");
   return Boolean(key && !key.includes("...") && key.startsWith("re_"));
 }
 
@@ -102,86 +107,228 @@ export async function dispatchOmnichannelNotification(
     return { sent: true, channelUsed: chosenChannel };
   }
 
-  const canUseWhatsApp =
-    Boolean(params.recipientPhoneE164) &&
-    (!params.requiresOptIn || params.whatsappOptIn);
-
-  if (canUseWhatsApp && hasLiveWhatsAppConfig()) {
-    const cleanPhone = params.recipientPhoneE164!.replace(/[^0-9]/g, "");
-    try {
-      const waRes = await fetch(
-        `https://graph.facebook.com/v21.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            messaging_product: "whatsapp",
-            to: cleanPhone,
-            type: "text",
-            text: { preview_url: true, body: params.whatsappBody },
-          }),
-        }
-      );
-
-      if (waRes.ok) {
-        const waJson = (await waRes.json()) as {
-          messages?: Array<{ id?: string }>;
-        };
-        const inserted = await db
-          .insert(notificationLogs)
-          .values({
-            userId: params.userId ?? null,
-            channel: "WHATSAPP",
-            templateKey: params.templateKey,
-            dedupKey: params.dedupKey,
-            recipient: params.recipientPhoneE164!,
-            providerMessageId: waJson.messages?.[0]?.id ?? null,
-            status: "SENT",
-            payload: { body: params.whatsappBody },
-          })
-          .onConflictDoNothing()
-          .returning();
-
-        if (inserted.length === 0) return { sent: false, channelUsed: "DUPLICATE" };
-        return { sent: true, channelUsed: "WHATSAPP" };
-      }
-    } catch (err) {
-      console.error("Fallo envío WhatsApp Cloud API, activando fallback Email:", err);
-    }
-  }
-
-  let providerMsgId: string | null = null;
-  if (hasLiveResendConfig()) {
-    const resend = new Resend(process.env.RESEND_API_KEY!);
-    const emailRes = await resend.emails.send({
-      from: process.env.EMAIL_FROM ?? "Pilates Club <onboarding@resend.dev>",
-      to: params.recipientEmail,
-      subject: params.subject,
-      html: wrapEditorialEmail(params.subject, params.emailHtmlBody),
-    });
-    providerMsgId = emailRes.data?.id ?? null;
-  }
-
-  const insertedEmail = await db
-    .insert(notificationLogs)
-    .values({
+  if (recoverableNotificationTemplates.some((key) => key === params.templateKey)) {
+    await db.insert(notificationLogs).values({
       userId: params.userId ?? null,
       channel: "EMAIL",
       templateKey: params.templateKey,
       dedupKey: params.dedupKey,
-      recipient: params.recipientEmail,
-      providerMessageId: providerMsgId,
-      status: "SENT",
-      payload: { subject: params.subject, whatsappBody: params.whatsappBody },
-    })
-    .onConflictDoNothing()
-    .returning();
+      recipient: "—",
+      status: "QUEUED",
+      payload: { dispatch: params, whatsappBody: params.whatsappBody, attempts: 0 },
+    }).onConflictDoNothing({ target: notificationLogs.dedupKey });
+    return attemptQueuedNotification(params.dedupKey);
+  }
 
-  if (insertedEmail.length === 0) return { sent: false, channelUsed: "DUPLICATE" };
-  return { sent: true, channelUsed: "EMAIL" };
+  const delivery = await deliverNotification(params);
+  if (!delivery) return { sent: false, channelUsed: "EMAIL" };
+  const [logged] = await db.insert(notificationLogs).values({
+    userId: params.userId ?? null,
+    templateKey: params.templateKey,
+    dedupKey: params.dedupKey,
+    ...delivery,
+    status: delivery.status === "ACCEPTED" ? "SENT" : delivery.status,
+    payload: { subject: params.subject, whatsappBody: params.whatsappBody },
+  }).onConflictDoNothing().returning({ id: notificationLogs.id });
+  return { sent: Boolean(logged), channelUsed: logged ? delivery.channel : "DUPLICATE" };
+}
+
+type Delivery = {
+  channel: "WHATSAPP" | "EMAIL";
+  recipient: string;
+  providerMessageId?: string;
+  status: "ACCEPTED" | "SIMULATED";
+};
+
+async function deliverNotification(params: DispatchOmnichannelParams): Promise<Delivery | null> {
+  const whatsappMode = integrationMode("WHATSAPP");
+  const emailMode = integrationMode("EMAIL");
+  const whatsappRecipient = whatsappMode === "test"
+    ? process.env.PILATES_TEST_WHATSAPP_TO : params.recipientPhoneE164;
+  const emailRecipient = emailMode === "test" ? process.env.PILATES_TEST_EMAIL_TO : params.recipientEmail;
+  const wantsWhatsApp = Boolean(params.recipientPhoneE164) &&
+    (!params.requiresOptIn || params.whatsappOptIn);
+
+  function simulate(channel: Delivery["channel"]): Delivery {
+    return { channel, recipient: "fixture@pilates-staging.invalid", status: "SIMULATED" };
+  }
+
+  if (wantsWhatsApp && whatsappMode === "mock") return simulate("WHATSAPP");
+  if (wantsWhatsApp && whatsappRecipient && hasLiveWhatsAppConfig()) {
+    try {
+      const response = await fetch(
+        `https://graph.facebook.com/v21.0/${providerSetting("WHATSAPP", "WHATSAPP_PHONE_NUMBER_ID")}/messages`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(4_000),
+          headers: {
+            Authorization: `Bearer ${providerSetting("WHATSAPP", "WHATSAPP_ACCESS_TOKEN")}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            messaging_product: "whatsapp",
+            to: whatsappRecipient.replace(/[^0-9]/g, ""),
+            type: "text",
+            text: { preview_url: true, body: params.whatsappBody },
+          }),
+        },
+      );
+      if (response.ok) {
+        const data = await response.json() as { messages?: Array<{ id?: string }> };
+        const id = data.messages?.[0]?.id;
+        if (id) return { channel: "WHATSAPP", recipient: whatsappRecipient, providerMessageId: id, status: "ACCEPTED" };
+      }
+    } catch {
+      // El correo queda disponible como respaldo.
+    }
+  }
+
+  if (emailMode === "mock") return simulate("EMAIL");
+  const emailFrom = providerSetting("EMAIL", "EMAIL_FROM");
+  if (!emailRecipient || !emailFrom || !hasLiveResendConfig()) return null;
+  try {
+    const resend = new Resend(providerSetting("EMAIL", "RESEND_API_KEY")!);
+    const result = await resend.emails.send({
+      from: emailFrom,
+      to: emailRecipient,
+      subject: params.subject,
+      html: wrapEditorialEmail(params.subject, params.emailHtmlBody),
+    }, { idempotencyKey: params.dedupKey });
+    if (result.data?.id) {
+      return { channel: "EMAIL", recipient: emailRecipient, providerMessageId: result.data.id, status: "ACCEPTED" };
+    }
+  } catch {
+    // Un fallo de ambos canales deja el aviso disponible para reintento.
+  }
+  return null;
+}
+
+const queueStatuses = ["QUEUED", "RETRY_PENDING"];
+const maxAttempts = 5;
+type QueuePayload = { dispatch?: DispatchOmnichannelParams; whatsappBody: string; attempts: number; nextAttemptAt?: string };
+
+function readyNotifications(now: Date) {
+  return and(inArray(notificationLogs.status, queueStatuses),
+    sql`coalesce(${notificationLogs.payload}->>'nextAttemptAt', '') <= ${now.toISOString()}`);
+}
+
+async function attemptQueuedNotification(dedupKey: string): Promise<{ sent: boolean; channelUsed: Delivery["channel"] | "DUPLICATE" }> {
+  return db.transaction(async (tx) => {
+    const now = new Date();
+    const [row] = await tx.select().from(notificationLogs)
+      .where(and(eq(notificationLogs.dedupKey, dedupKey), readyNotifications(now)))
+      .for("update", { skipLocked: true });
+    const payload = row?.payload as QueuePayload | undefined;
+    if (!row || !payload?.dispatch) return { sent: false, channelUsed: "DUPLICATE" };
+    const params = payload.dispatch;
+    const whereId = eq(notificationLogs.id, row.id);
+    const preview = { whatsappBody: payload.whatsappBody, attempts: payload.attempts };
+    if (params.expiresAt && params.expiresAt <= now.toISOString()) {
+      await tx.update(notificationLogs).set({ status: "EXPIRED", payload: preview, sentAt: now }).where(whereId);
+      return { sent: false, channelUsed: "EMAIL" };
+    }
+
+    // El consentimiento se consulta de nuevo al reintentar un recordatorio.
+    if (params.requiresOptIn && params.userId) {
+      const [student] = await tx.select({ whatsappOptIn: users.whatsappOptIn, phone: users.phoneE164, email: users.email })
+        .from(users).where(eq(users.id, params.userId));
+      params.whatsappOptIn = student?.whatsappOptIn ?? false;
+      params.recipientPhoneE164 = student?.phone;
+      params.recipientEmail = student?.email ?? params.recipientEmail;
+    }
+    const delivery = await deliverNotification(params);
+    const attempts = payload.attempts + 1;
+    if (delivery) {
+      const receipt = delivery.channel === "WHATSAPP" && delivery.providerMessageId
+        ? await findEarlyWhatsAppReceipt(tx, delivery.providerMessageId) : undefined;
+      await tx.update(notificationLogs).set({
+        ...delivery, status: receipt ?? delivery.status,
+        sentAt: now, payload: { ...preview, attempts },
+      }).where(whereId);
+      return { sent: true, channelUsed: delivery.channel };
+    }
+
+    const nextAttemptAt = new Date(now.getTime() + 15 * 60_000 * 2 ** (attempts - 1)).toISOString();
+    await tx.update(notificationLogs).set({
+      sentAt: now,
+      status: attempts < maxAttempts ? "RETRY_PENDING" : "FAILED",
+      payload: attempts < maxAttempts
+        ? { ...preview, attempts, dispatch: params, nextAttemptAt }
+        : { ...preview, attempts },
+    }).where(whereId);
+    return { sent: false, channelUsed: "EMAIL" };
+  });
+}
+
+export async function runNotificationQueueJob() {
+  if (!isDatabaseConfigured()) return { retried: 0, accepted: 0 };
+  const due = await db.select({ key: notificationLogs.dedupKey }).from(notificationLogs)
+    .where(readyNotifications(new Date())).orderBy(asc(notificationLogs.sentAt)).limit(10);
+  let accepted = 0;
+  for (const { key } of due) {
+    if ((await attemptQueuedNotification(key)).sent) accepted++;
+  }
+  return { retried: due.length, accepted };
+}
+
+type WhatsAppReceipt = "DELIVERED" | "DELIVERY_FAILED";
+const whatsappReceiptKey = (id: string, status: WhatsAppReceipt) => `whatsapp:receipt:${id}:${status}`;
+
+async function lockWhatsAppReceipt(tx: DbTransaction, id: string) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`whatsapp:receipt:${id}`}))`);
+}
+
+async function findEarlyWhatsAppReceipt(tx: DbTransaction, id: string) {
+  await lockWhatsAppReceipt(tx, id);
+  const receipts = await tx.select({ status: webhookEvents.status }).from(webhookEvents)
+    .where(inArray(webhookEvents.externalEventId, [
+      whatsappReceiptKey(id, "DELIVERED"), whatsappReceiptKey(id, "DELIVERY_FAILED"),
+    ]));
+  return receipts.some((row) => row.status === "DELIVERED") ? "DELIVERED"
+    : receipts.some((row) => row.status === "DELIVERY_FAILED") ? "DELIVERY_FAILED" : undefined;
+}
+
+export async function recordWhatsAppDelivery(providerId: string, status: WhatsAppReceipt) {
+  await db.transaction(async (tx) => {
+    await lockWhatsAppReceipt(tx, providerId);
+    const [row] = await tx.select({ id: notificationLogs.id, status: notificationLogs.status, templateKey: notificationLogs.templateKey })
+      .from(notificationLogs).where(and(eq(notificationLogs.channel, "WHATSAPP"),
+        eq(notificationLogs.providerMessageId, providerId))).limit(1);
+    if (!row) {
+      // Meta puede avisar antes de que la respuesta de envío quede registrada.
+      await tx.insert(webhookEvents).values({
+        provider: "WHATSAPP", externalEventId: whatsappReceiptKey(providerId, status),
+        eventTopic: "WHATSAPP_DELIVERY", resourceId: providerId, signatureValid: true,
+        payload: {}, status,
+      }).onConflictDoNothing({ target: webhookEvents.externalEventId });
+      return;
+    }
+    if (recoverableNotificationTemplates.some((key) => key === row.templateKey) &&
+        (row.status === "ACCEPTED" || (status === "DELIVERED" && row.status === "DELIVERY_FAILED"))) {
+      await tx.update(notificationLogs).set({ status }).where(eq(notificationLogs.id, row.id));
+    }
+  });
+}
+
+export async function runEmailDeliveryChecks() {
+  if (!isDatabaseConfigured() || !hasLiveResendConfig()) return;
+  const now = new Date();
+  const emails = await db.select({ id: notificationLogs.id, providerId: notificationLogs.providerMessageId })
+    .from(notificationLogs).where(and(eq(notificationLogs.channel, "EMAIL"), eq(notificationLogs.status, "ACCEPTED"),
+      isNotNull(notificationLogs.providerMessageId), gte(notificationLogs.sentAt, new Date(now.getTime() - 7 * 86_400_000))))
+    .orderBy(sql`coalesce(${notificationLogs.payload}->>'lastCheckedAt', '')`, asc(notificationLogs.sentAt)).limit(5);
+  const resend = new Resend(providerSetting("EMAIL", "RESEND_API_KEY")!);
+  for (const email of emails) {
+    if (!email.providerId) continue;
+    const result = await resend.emails.get(email.providerId).catch(() => null);
+    const event = result?.data?.last_event;
+    const status = event && ["delivered", "opened", "clicked"].includes(event) ? "DELIVERED"
+      : event && ["bounced", "canceled", "failed"].includes(event) ? "DELIVERY_FAILED" : "ACCEPTED";
+    await db.update(notificationLogs).set({
+      status,
+      payload: sql`${notificationLogs.payload} || jsonb_build_object('lastCheckedAt', ${now.toISOString()}::text)`,
+    }).where(and(eq(notificationLogs.id, email.id), eq(notificationLogs.status, "ACCEPTED")));
+  }
 }
 
 /**
@@ -335,13 +482,10 @@ export async function sendPartnerAddonSaleAlert(params: {
   partnerName: string;
   partnerEmail: string;
   partnerWhatsapp?: string | null;
-  studentName: string;
-  studentEmail: string;
 }) {
   const lines = [
     "✨ *Nuevo Extra Vendido en Checkout Pilates Club ®*",
     `• Servicio: ${params.addonTitle} (${formatCurrencyARS(params.priceArs)})`,
-    `• Alumna: ${params.studentName} (${params.studentEmail})`,
     `• Código Voucher: *${params.voucherCode}*`,
   ];
   const whatsappBody = lines.join("\n");
@@ -388,6 +532,7 @@ export async function sendUpcomingClassReminder(params: {
     whatsappOptIn: params.whatsappOptIn,
     requiresOptIn: true,
     templateKey: "CLASS_REMINDER_18H",
+    expiresAt: params.startsAt.toISOString(),
     dedupKey: `class_rem_18h:${params.bookingId}`,
     subject: `Recordatorio de tu clase de ${params.disciplineName} · Pilates Club ®`,
     whatsappBody,
@@ -428,6 +573,7 @@ export async function sendPackExpiringReminder(params: {
     whatsappOptIn: params.whatsappOptIn,
     requiresOptIn: true,
     templateKey: "PACK_EXPIRY_WARNING",
+    expiresAt: params.expiresAt.toISOString(),
     dedupKey: `pack_exp_${params.daysLeft}d:${params.userPackId}`,
     subject: `Tenés ${params.sessionsRemaining} sesiones disponibles por vencer · Pilates Club ®`,
     whatsappBody,
@@ -490,6 +636,7 @@ export async function sendWaitlistSpotReleasedAlert(params: {
   disciplineName: string;
   coachName: string;
   startsAt: Date;
+  requireProviderDelivery?: boolean;
 }) {
   const firstName = params.fullName.split(" ")[0];
   const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
@@ -508,6 +655,7 @@ export async function sendWaitlistSpotReleasedAlert(params: {
     recipientPhoneE164: params.phoneE164,
     whatsappOptIn: params.whatsappOptIn,
     requiresOptIn: false,
+    requireProviderDelivery: params.requireProviderDelivery,
     templateKey: "WAITLIST_SPOT_RELEASED",
     dedupKey: `waitlist_spot:${params.waitlistEntryId}`,
     subject: `¡Se liberó una cama en ${params.disciplineName}! · Pilates Club ®`,

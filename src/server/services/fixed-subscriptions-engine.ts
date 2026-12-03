@@ -12,13 +12,13 @@ import {
   userPacks,
   users,
   waitlistEntries,
+  webhookEvents,
   weeklySchedules,
 } from "@/db/schema";
-import { cancelMpPreapprovalMandate } from "@/lib/mercadopago";
+import { cancelMpPreapprovalMandate, canSimulateFixedEnrollment, getMpMandate } from "@/lib/mercadopago";
 import {
   computeNextFixedSubscriptionWindow,
-  computePackExpirationUtc,
-  toArgentinaTime,
+  firstFixedCycleEndUtc,
 } from "@/lib/timezone";
 import {
   sendPackPurchaseWithSixHourPolicy,
@@ -61,6 +61,22 @@ async function materializeFixedSlotsForSubscriptionTx(
     .orderBy(asc(classSessions.id))
     .for("update");
 
+  const debitBooking = async (bookingId: string) => {
+    const [pack] = await tx.update(userPacks)
+      .set({
+        sessionsRemaining: sql`${userPacks.sessionsRemaining} - 1`,
+        status: sql`CASE WHEN ${userPacks.sessionsRemaining} = 1 THEN 'EXHAUSTED'::user_pack_status ELSE ${userPacks.status} END`,
+      })
+      .where(and(eq(userPacks.id, params.userPackId), gt(userPacks.sessionsRemaining, 0)))
+      .returning({ balance: userPacks.sessionsRemaining });
+    if (!pack) throw new Error("Las fechas fijas del ciclo superan las sesiones pagadas.");
+    await tx.insert(sessionLedger).values({
+      userId: params.userId, userPackId: params.userPackId, bookingId,
+      movementType: "BOOKING_DEBIT", delta: -1, balanceAfter: pack.balance,
+      notes: "Reserva de horario fijo del ciclo abonado",
+    });
+  };
+
   for (const sess of matchingSessions) {
     const isInsidePaidCycle = sess.startsAt <= params.paidPeriodEnd;
     const desiredStatus = isInsidePaidCycle
@@ -79,6 +95,7 @@ async function materializeFixedSlotsForSubscriptionTx(
 
     if (existing) {
       if (
+        existing.fixedSubscriptionId === params.subscriptionId &&
         existing.status === "FIXED_SLOT_RESERVED" &&
         desiredStatus === "CONFIRMED"
       ) {
@@ -90,16 +107,17 @@ async function materializeFixedSlotsForSubscriptionTx(
             fixedSubscriptionId: params.subscriptionId,
           })
           .where(eq(bookings.id, existing.id));
+        await debitBooking(existing.id);
       }
       continue;
     }
 
     if (sess.seatsOccupied >= sess.capacityTotal) {
-      // Si el turno puntual estaba lleno al momento del alta, lo saltea sin romper el resto del mes
+      if (isInsidePaidCycle) throw new Error("Un turno fijo del ciclo pagado perdió el cupo disponible.");
       continue;
     }
 
-    await tx.insert(bookings).values({
+    const [created] = await tx.insert(bookings).values({
       userId: params.userId,
       classSessionId: sess.id,
       userPackId: isInsidePaidCycle ? params.userPackId : null,
@@ -107,7 +125,8 @@ async function materializeFixedSlotsForSubscriptionTx(
       status: desiredStatus,
       termsVersion: params.termsVersion,
       termsAcceptedAt: params.termsAcceptedAt,
-    });
+    }).returning({ id: bookings.id });
+    if (isInsidePaidCycle) await debitBooking(created.id);
 
     await tx
       .update(classSessions)
@@ -175,12 +194,15 @@ export async function releaseFutureFixedHoldsTx(
 /**
  * Activa el Ciclo 1 o procesa la Renovación Anticipada (-8 a -10 días) aprobada por Webhook MP.
  */
+export class FixedPaymentNeedsReconciliation extends Error {}
+
 export async function activateOrRenewFixedSubscriptionTx(
   tx: DbTransaction,
   params: {
     subscriptionId: string;
     orderId?: string;
     mpPaymentId: string;
+    simulateEnrollment?: boolean;
   }
 ) {
   const [sub] = await tx
@@ -219,6 +241,25 @@ export async function activateOrRenewFixedSubscriptionTx(
     };
   }
 
+  const now = new Date();
+  if (
+    ["CANCEL_SCHEDULED", "CANCELLED", "EXPIRED_UNPAID"].includes(sub.status) ||
+    (sub.currentServiceEnd && now > sub.currentServiceEnd)
+  ) {
+    throw new FixedPaymentNeedsReconciliation("El abono está dado de baja o vencido. El pago requiere conciliación antes de asignar cupos.");
+  }
+  const isSimulatedEnrollment =
+    params.simulateEnrollment && !sub.mpPreapprovalId && canSimulateFixedEnrollment();
+  if (!sub.currentServiceEnd && !isSimulatedEnrollment) {
+    if (!sub.mpPreapprovalId) throw new Error("El primer ciclo requiere un mandato autorizado.");
+    const mandate = await getMpMandate(sub.mpPreapprovalId);
+    if (mandate.status !== "authorized" || mandate.external_reference !== sub.id ||
+        mandate.auto_recurring?.currency_id !== "ARS" ||
+        Number(mandate.auto_recurring.transaction_amount) !== sub.recurringAmountArs) {
+      throw new Error("El mandato de débito todavía no habilita este abono.");
+    }
+  }
+
   const slotsRows = await tx
     .select({ weeklyScheduleId: fixedSubscriptionSlots.weeklyScheduleId })
     .from(fixedSubscriptionSlots)
@@ -230,7 +271,7 @@ export async function activateOrRenewFixedSubscriptionTx(
     );
   const slotIds = slotsRows.map((s) => s.weeklyScheduleId);
 
-  const now = new Date();
+  let scheduledBillingAt = now;
   let newStartUtc: Date;
   let newEndUtc: Date;
   let nextBillingUtc: Date;
@@ -239,7 +280,7 @@ export async function activateOrRenewFixedSubscriptionTx(
   if (!sub.currentServiceEnd || sub.status === "PENDING_AUTH") {
     // Ciclo inicial 1
     newStartUtc = now;
-    newEndUtc = computePackExpirationUtc(now, 30);
+    newEndUtc = firstFixedCycleEndUtc(now, sub.anchorDayOfMonth);
     const windowNext = computeNextFixedSubscriptionWindow({
       currentPeriodEndUtc: newEndUtc,
       anchorDayOfMonth: sub.anchorDayOfMonth,
@@ -254,6 +295,7 @@ export async function activateOrRenewFixedSubscriptionTx(
       anchorDayOfMonth: sub.anchorDayOfMonth,
       billingLeadDays: sub.billingLeadDays,
     });
+    scheduledBillingAt = windowNext.scheduledBillingAtUtc;
     newStartUtc = windowNext.nextServiceStartUtc;
     newEndUtc = windowNext.nextServiceEndUtc;
 
@@ -287,7 +329,7 @@ export async function activateOrRenewFixedSubscriptionTx(
     cycleNumber: nextCycleNumber,
     servicePeriodStart: newStartUtc,
     servicePeriodEnd: newEndUtc,
-    scheduledBillingAt: now,
+    scheduledBillingAt,
     mpPaymentId: params.mpPaymentId,
     orderId: params.orderId ?? null,
     status: "PAID",
@@ -347,14 +389,14 @@ export async function activateOrRenewFixedSubscriptionTx(
 
 /**
  * Baja voluntaria solicitada por la alumna desde su portal:
- * Cancela inmediatamente el mandato en MercadoPago y libera los holds posteriores al ciclo ya abonado.
+ * Detiene el débito y deja los turnos del período pago hasta el corte.
  */
 export async function cancelFixedSubscriptionByUser(params: {
   userId: string;
   subscriptionId: string;
   reason?: string;
 }) {
-  const result = await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     const [sub] = await tx
       .select()
       .from(fixedSubscriptions)
@@ -371,34 +413,22 @@ export async function cancelFixedSubscriptionByUser(params: {
       throw new Error("La suscripción ya se encuentra dada de baja.");
     }
 
+    if (sub.mpPreapprovalId) await cancelMpPreapprovalMandate(sub.mpPreapprovalId);
     const cutoff = sub.currentServiceEnd ?? new Date();
 
     await tx
       .update(fixedSubscriptions)
       .set({
-        status: "CANCEL_SCHEDULED",
+        status: sub.currentServiceEnd ? "CANCEL_SCHEDULED" : "CANCELLED",
         cancelRequestedAt: new Date(),
         cancellationReason: params.reason ?? "Baja autogestionada desde Portal Alumna",
       })
       .where(eq(fixedSubscriptions.id, sub.id));
 
-    const releasedSessionIds = await releaseFutureFixedHoldsTx(tx, {
-      subscriptionId: sub.id,
-      afterUtc: cutoff,
-    });
-
     return {
-      mpPreapprovalId: sub.mpPreapprovalId,
       currentServiceEnd: cutoff,
-      releasedSessionIds,
     };
   });
-
-  if (result.mpPreapprovalId) {
-    await cancelMpPreapprovalMandate(result.mpPreapprovalId);
-  }
-
-  return result;
 }
 
 /**
@@ -413,6 +443,7 @@ export async function runFixedSubscriptionsCutoffSweep() {
     .where(
       and(
         inArray(fixedSubscriptions.status, [
+          "ACTIVE",
           "PAST_DUE_GRACE",
           "CANCEL_SCHEDULED",
         ]),
@@ -423,14 +454,23 @@ export async function runFixedSubscriptionsCutoffSweep() {
   let processedCount = 0;
 
   for (const sub of expiredSubs) {
-    if (sub.mpPreapprovalId) {
-      await cancelMpPreapprovalMandate(sub.mpPreapprovalId);
-    }
-
     const releasedSessionIds = await db.transaction(async (tx) => {
-      const nextStatus =
-        sub.status === "PAST_DUE_GRACE" ? "EXPIRED_UNPAID" : "CANCELLED";
-
+      const [current] = await tx.select().from(fixedSubscriptions)
+        .where(eq(fixedSubscriptions.id, sub.id)).for("update");
+      if (!current?.currentServiceEnd || current.currentServiceEnd > now ||
+          !["ACTIVE", "PAST_DUE_GRACE", "CANCEL_SCHEDULED"].includes(current.status)) return null;
+      if (current.mpPreapprovalId && current.status !== "CANCEL_SCHEDULED") {
+        await tx.insert(webhookEvents).values({
+          provider: "INTERNAL",
+          externalEventId: `fixed-cutoff-cancel:${current.mpPreapprovalId}`,
+          eventTopic: "fixed_cutoff_cancel_mandate",
+          resourceId: current.mpPreapprovalId,
+          signatureValid: false,
+          payload: { subscriptionId: current.id },
+          status: "PENDING",
+        }).onConflictDoNothing({ target: webhookEvents.externalEventId });
+      }
+      const nextStatus = current.status === "CANCEL_SCHEDULED" ? "CANCELLED" : "EXPIRED_UNPAID";
       await tx
         .update(fixedSubscriptions)
         .set({ status: nextStatus })
@@ -438,9 +478,11 @@ export async function runFixedSubscriptionsCutoffSweep() {
 
       return await releaseFutureFixedHoldsTx(tx, {
         subscriptionId: sub.id,
-        afterUtc: now,
+        afterUtc: current.currentServiceEnd,
       });
     });
+
+    if (!releasedSessionIds) continue;
 
     // Si liberó camas con lista de espera, avisa automáticamente
     if (releasedSessionIds.length > 0) {
@@ -486,5 +528,36 @@ export async function runFixedSubscriptionsCutoffSweep() {
     processedCount++;
   }
 
-  return { processedCount };
+  const pending = and(
+    eq(webhookEvents.provider, "INTERNAL"),
+    eq(webhookEvents.eventTopic, "fixed_cutoff_cancel_mandate"),
+    inArray(webhookEvents.status, ["PENDING", "FAILED"]),
+  );
+  const candidates = await db.select({ id: webhookEvents.id }).from(webhookEvents)
+    .where(pending)
+    .orderBy(asc(webhookEvents.processedAt))
+    .limit(10);
+
+  for (const candidate of candidates) {
+    await db.transaction(async (tx) => {
+      const [task] = await tx.select({ mandateId: webhookEvents.resourceId }).from(webhookEvents)
+        .where(and(eq(webhookEvents.id, candidate.id), pending))
+        .for("update", { skipLocked: true });
+      if (!task) return;
+      let errorMessage: string | null = null;
+      try {
+        await cancelMpPreapprovalMandate(task.mandateId);
+      } catch (error) {
+        errorMessage = error instanceof Error ? error.message.slice(0, 500) : "No se pudo cancelar el mandato.";
+      }
+      await tx.update(webhookEvents).set({
+        status: errorMessage === null ? "PROCESSED" : "FAILED",
+        errorMessage,
+        processedAt: new Date(),
+      }).where(eq(webhookEvents.id, candidate.id));
+    });
+  }
+  const [remaining] = await db.select({ count: sql<number>`count(*)::int` })
+    .from(webhookEvents).where(pending);
+  return { processedCount, pendingCancellations: remaining.count };
 }

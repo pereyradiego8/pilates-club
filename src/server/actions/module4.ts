@@ -1,6 +1,9 @@
 "use server";
 
-import { eq } from "drizzle-orm";
+import { canShowCatalogFixtures, integrationMode, schedulerMode } from "@/lib/integration-env";
+
+import { TZDate } from "@date-fns/tz";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { db } from "@/db";
@@ -10,10 +13,11 @@ import {
   discountCoupons,
   fixedSubscriptions,
   orders,
+  orderItems,
 } from "@/db/schema";
-import { updateMpPreapprovalCardToken } from "@/lib/mercadopago";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { computeNextFixedSubscriptionWindow } from "@/lib/timezone";
+import { fetchMpPaymentById, updateMpPreapprovalCardToken } from "@/lib/mercadopago";
+import { getSessionUser } from "@/lib/supabase/server";
+import { AR_TIMEZONE, computeNextFixedSubscriptionWindow } from "@/lib/timezone";
 import { getDemoState } from "@/server/demo/local-demo-store";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
 import { fulfillApprovedOrderTransaction } from "@/server/services/booking-engine";
@@ -42,8 +46,10 @@ export async function saveCheckoutAddonAction(rawInput: unknown) {
 
     if (!isDatabaseConfigured()) {
       const demo = getDemoState();
-      demo.addons.unshift({
-        id: `addon-${Date.now()}`,
+      const previous = data.id ? demo.addons.find((addon) => addon.id === data.id) : undefined;
+      if (data.id && !previous) throw new Error("El extra ya no existe.");
+      const addon = {
+        id: previous?.id ?? `addon-${Date.now()}`,
         title: data.title,
         subtitle: data.subtitle ?? "Alianza Bienestar",
         description: data.description,
@@ -56,17 +62,19 @@ export async function saveCheckoutAddonAction(rawInput: unknown) {
         partnerNotifyEmail: data.partnerNotifyEmail || "pilatesclubb@gmail.com",
         partnerNotifyWhatsapp: data.partnerNotifyWhatsapp || "+5491141811763",
         voucherValidityDays: data.voucherValidityDays,
-        maxQtyPerOrder: 2,
-        isActive: true,
-        sortOrder: demo.addons.length + 1,
-      });
+        maxQtyPerOrder: previous?.maxQtyPerOrder ?? 2,
+        isActive: previous?.isActive ?? true,
+        sortOrder: previous?.sortOrder ?? demo.addons.length + 1,
+      };
+      if (previous) Object.assign(previous, addon);
+      else demo.addons.unshift(addon);
       revalidatePath("/reservar");
       revalidatePath("/admin/comercial");
       return { ok: true as const };
     }
 
     await requireAdminOrStaff();
-    await db.insert(checkoutAddons).values({
+    const values = {
       title: data.title,
       subtitle: data.subtitle || null,
       description: data.description,
@@ -77,9 +85,28 @@ export async function saveCheckoutAddonAction(rawInput: unknown) {
       partnerNotifyEmail: data.partnerNotifyEmail || null,
       partnerNotifyWhatsapp: data.partnerNotifyWhatsapp || null,
       voucherValidityDays: data.voucherValidityDays,
-      maxQtyPerOrder: 2,
-      isActive: true,
-    });
+    };
+    if (data.id) {
+      await db.transaction(async (tx) => {
+        const [previous] = await tx.select().from(checkoutAddons).where(eq(checkoutAddons.id, data.id!)).for("update");
+        if (!previous) throw new Error("El extra ya no existe.");
+        const snapshot = {
+          conditionsText: previous.conditionsText, partnerName: previous.partnerName,
+          voucherValidityDays: previous.voucherValidityDays,
+        };
+        await tx.update(orderItems)
+          .set({ metadata: sql`${orderItems.metadata} || ${JSON.stringify(snapshot)}::jsonb` })
+          .where(and(eq(orderItems.referenceId, previous.id), eq(orderItems.itemType, "CHECKOUT_ADDON"),
+            sql`NOT (${orderItems.metadata} ? 'conditionsText')`));
+        await tx.update(checkoutAddons).set({
+          ...values,
+          subtitle: data.subtitle === undefined ? previous.subtitle : values.subtitle,
+          partnerNotifyWhatsapp: data.partnerNotifyWhatsapp === undefined ? previous.partnerNotifyWhatsapp : values.partnerNotifyWhatsapp,
+        }).where(eq(checkoutAddons.id, previous.id));
+      });
+    } else {
+      await db.insert(checkoutAddons).values({ ...values, maxQtyPerOrder: 2, isActive: true });
+    }
 
     revalidatePath("/reservar");
     revalidatePath("/admin/comercial");
@@ -129,13 +156,24 @@ const couponSchema = z.object({
   discountValue: z.coerce.number().int().positive(),
   minOrderArs: z.coerce.number().int().min(0).default(0),
   maxUsesTotal: z.coerce.number().int().positive().optional(),
-  validUntilDate: z.string().optional(),
+  validFromDate: z.string().date().optional(),
+  validUntilDate: z.string().date().optional(),
 });
 
 export async function saveDiscountCouponAction(rawInput: unknown) {
   try {
     const data = couponSchema.parse(rawInput);
     const upperCode = data.code.toUpperCase().replace(/\s+/g, "");
+    const now = new Date();
+    const argentinaDate = (date: string, endOfDay: boolean) => {
+      const [year, month, day] = date.split("-").map(Number);
+      return new Date(new TZDate(year, month - 1, day, endOfDay ? 23 : 0,
+        endOfDay ? 59 : 0, endOfDay ? 59 : 0, endOfDay ? 999 : 0, AR_TIMEZONE).getTime());
+    };
+    const validFrom = data.validFromDate ? argentinaDate(data.validFromDate, false) : now;
+    const validUntil = data.validUntilDate ? argentinaDate(data.validUntilDate, true) : null;
+    if (validUntil && validUntil < validFrom) throw new Error("La fecha de fin debe ser igual o posterior al inicio.");
+
 
     if (!isDatabaseConfigured()) {
       const demo = getDemoState();
@@ -146,10 +184,8 @@ export async function saveDiscountCouponAction(rawInput: unknown) {
         discountValue: data.discountValue,
         appliesTo: "ALL",
         minOrderArs: data.minOrderArs,
-        validFrom: new Date(),
-        validUntil: data.validUntilDate
-          ? new Date(`${data.validUntilDate}T23:59:59Z`)
-          : new Date(Date.now() + 60 * 86400000),
+        validFrom,
+        validUntil: validUntil ?? new Date(now.getTime() + 60 * 86400000),
         maxUsesTotal: data.maxUsesTotal ?? 100,
         maxUsesPerUser: 1,
         usesCount: 0,
@@ -166,9 +202,8 @@ export async function saveDiscountCouponAction(rawInput: unknown) {
       discountValue: data.discountValue,
       appliesTo: "ALL",
       minOrderArs: data.minOrderArs,
-      validUntil: data.validUntilDate
-        ? new Date(`${data.validUntilDate}T23:59:59Z`)
-        : null,
+      validFrom,
+      validUntil,
       maxUsesTotal: data.maxUsesTotal ?? null,
       isActive: true,
     });
@@ -211,23 +246,26 @@ export async function toggleCouponActiveAction(id: string, isActive: boolean) {
 // 3. CANJE DE VOUCHERS SPA & APROBACIÓN DE TRANSFERENCIAS EN OPERACIÓN DIARIA
 export async function markVoucherRedeemedAction(voucherId: string) {
   try {
-    if (!isDatabaseConfigured()) {
+    if (!isDatabaseConfigured() && canShowCatalogFixtures()) {
       const demo = getDemoState();
       const v = demo.vouchers.find((item) => item.id === voucherId);
-      if (v) {
-        v.status = "REDEEMED";
-        v.redeemedAt = new Date();
+      if (!v || v.status !== "ISSUED" || v.expiresAt <= new Date()) {
+        return { ok: false as const, error: "Este voucher ya no está disponible para canje." };
       }
+      v.status = "REDEEMED";
+      v.redeemedAt = new Date();
       revalidatePath("/admin/operacion");
       revalidatePath("/mi-cuenta");
       return { ok: true as const };
     }
 
     await requireAdminOrStaff();
-    await db
-      .update(addonVouchers)
-      .set({ status: "REDEEMED", redeemedAt: new Date() })
-      .where(eq(addonVouchers.id, voucherId));
+    const now = new Date();
+    const [redeemed] = await db.update(addonVouchers)
+      .set({ status: "REDEEMED", redeemedAt: now })
+      .where(and(eq(addonVouchers.id, voucherId), eq(addonVouchers.status, "ISSUED"), gt(addonVouchers.expiresAt, now)))
+      .returning({ id: addonVouchers.id });
+    if (!redeemed) return { ok: false as const, error: "Este voucher ya no está disponible para canje." };
 
     revalidatePath("/admin/operacion");
     revalidatePath("/mi-cuenta");
@@ -245,7 +283,11 @@ export async function approveBankTransferOrderAction(orderId: string) {
     if (!isDatabaseConfigured()) {
       const demo = getDemoState();
       const ord = demo.orders.find((o) => o.id === orderId);
-      if (ord) {
+      if (!ord || ord.paymentMethod !== "BANK_TRANSFER" ||
+          !["UNDER_REVIEW", "APPROVED"].includes(ord.paymentStatus)) {
+        return { ok: false as const, error: "Solo podés aprobar una transferencia informada y en revisión." };
+      }
+      if (ord.paymentStatus === "UNDER_REVIEW") {
         ord.paymentStatus = "APPROVED";
         ord.paidAt = new Date();
       }
@@ -257,7 +299,8 @@ export async function approveBankTransferOrderAction(orderId: string) {
     await requireAdminOrStaff();
     await fulfillApprovedOrderTransaction({
       orderId,
-      mpPaymentId: `TRANSFER-APPROVED-${Date.now()}`,
+      mpPaymentId: `TRANSFER-APPROVED-${orderId}`,
+      bankTransferApproval: true,
     });
 
     revalidatePath("/admin/operacion");
@@ -268,6 +311,37 @@ export async function approveBankTransferOrderAction(orderId: string) {
       ok: false as const,
       error: err instanceof Error ? err.message : "Error al aprobar transferencia.",
     };
+  }
+}
+
+export async function rejectBankTransferOrderAction(orderId: string) {
+  try {
+    if (!isDatabaseConfigured()) {
+      const order = getDemoState().orders.find((item) => item.id === orderId);
+      if (order?.paymentMethod !== "BANK_TRANSFER" ||
+          !["UNDER_REVIEW", "TRANSFER_REJECTED"].includes(order.paymentStatus)) {
+        return { ok: false as const, error: "Solo podés rechazar una transferencia en revisión." };
+      }
+      order.paymentStatus = "TRANSFER_REJECTED";
+    } else {
+      await requireAdminOrStaff();
+      const id = z.string().uuid().parse(orderId);
+      const transfer = and(eq(orders.id, id), eq(orders.paymentMethod, "BANK_TRANSFER"));
+      const [rejected] = await db.update(orders).set({ paymentStatus: "TRANSFER_REJECTED" })
+        .where(and(transfer, eq(orders.paymentStatus, "UNDER_REVIEW"))).returning({ id: orders.id });
+      if (!rejected) {
+        const [existing] = await db.select({ status: orders.paymentStatus }).from(orders).where(transfer);
+        if (existing?.status !== "TRANSFER_REJECTED") {
+          return { ok: false as const, error: "Solo podés rechazar una transferencia en revisión." };
+        }
+      }
+    }
+
+    revalidatePath("/admin/operacion");
+    revalidatePath("/mi-cuenta");
+    return { ok: true as const };
+  } catch {
+    return { ok: false as const, error: "No se pudo rechazar la transferencia." };
   }
 }
 
@@ -285,10 +359,7 @@ export async function cancelMyFixedSubscriptionAction(subscriptionId: string) {
       return { ok: true as const };
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
     if (!user) return { ok: false as const, error: "Sesión expirada." };
 
     await cancelFixedSubscriptionByUser({
@@ -319,18 +390,12 @@ export async function updateMySubscriptionCardAction(params: {
           .replace(/\D/g, "")
           .slice(-4)
           .padStart(4, "8");
-        if (demo.fixedSubscription.status === "PAST_DUE_GRACE") {
-          demo.fixedSubscription.status = "ACTIVE";
-        }
       }
       revalidatePath("/mi-cuenta");
       return { ok: true as const };
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
     if (!user) return { ok: false as const, error: "Sesión expirada." };
 
     const [sub] = await db
@@ -342,19 +407,13 @@ export async function updateMySubscriptionCardAction(params: {
       return { ok: false as const, error: "Suscripción no encontrada." };
     }
 
-    if (sub.mpPreapprovalId) {
-      await updateMpPreapprovalCardToken({
-        preapprovalId: sub.mpPreapprovalId,
-        cardTokenId: params.cardTokenOrLastFour,
-      });
+    if (!sub.mpPreapprovalId) {
+      return { ok: false as const, error: "Esta suscripción todavía no tiene un mandato de débito." };
     }
-
-    if (sub.status === "PAST_DUE_GRACE") {
-      await db
-        .update(fixedSubscriptions)
-        .set({ status: "ACTIVE" })
-        .where(eq(fixedSubscriptions.id, sub.id));
-    }
+    await updateMpPreapprovalCardToken({
+      preapprovalId: sub.mpPreapprovalId,
+      cardTokenId: params.cardTokenOrLastFour,
+    });
 
     revalidatePath("/mi-cuenta");
     return { ok: true as const };
@@ -379,6 +438,10 @@ export async function simulateSubscriptionLifecycleEventAction(
 ) {
   try {
     if (eventType === "RUN_ALL_CRONS") {
+      if (schedulerMode() !== "manual") {
+        return { ok: false as const, error: "El disparador manual está deshabilitado." };
+      }
+      await requireAdminOrStaff();
       await runAllDailyJobsBundle();
       await runUpcomingClassRemindersJob();
       revalidatePath("/admin/automatizaciones");
@@ -388,6 +451,10 @@ export async function simulateSubscriptionLifecycleEventAction(
         message:
           "Cron jobs ejecutados: avisos de vencimiento (-7d/-3d), pre-aviso de débito (-48h) y recordatorios de clase enviados.",
       };
+    }
+
+    if (integrationMode("MP") !== "mock") {
+      return { ok: false as const, error: "La simulación de abonos está deshabilitada." };
     }
 
     if (!isDatabaseConfigured()) {
@@ -464,5 +531,34 @@ export async function simulateSubscriptionLifecycleEventAction(
       ok: false as const,
       error: err instanceof Error ? err.message : "Error en simulación.",
     };
+  }
+}
+export async function reconcileReviewedPaymentRefundAction(orderId: string) {
+  try {
+    await requireAdminOrStaff();
+    const id = z.string().uuid().parse(orderId);
+    const [order] = await db.select().from(orders).where(eq(orders.id, id));
+    if (order?.paymentStatus === "REFUNDED") return { ok: true as const };
+    if (!order?.mpPaymentId ||
+        !["COUPON_PAYMENT_REVIEW", "FIXED_PAYMENT_REVIEW"].includes(order.paymentStatus)) {
+      return { ok: false as const, error: "No hay un pago pendiente de revisión." };
+    }
+
+    const payment = await fetchMpPaymentById(order.mpPaymentId);
+    if (String(payment.id) !== order.mpPaymentId ||
+        (order.paymentStatus === "COUPON_PAYMENT_REVIEW" && payment.external_reference !== id) ||
+        payment.status !== "refunded" || payment.currency_id !== "ARS" ||
+        Math.round(Number(payment.transaction_amount) * 100) !== order.totalArs * 100) {
+      return { ok: false as const, error: "Mercado Pago todavía no confirma una devolución total." };
+    }
+
+    await db.update(orders).set({ paymentStatus: "REFUNDED" }).where(
+      and(eq(orders.id, id), eq(orders.paymentStatus, order.paymentStatus)),
+    );
+    revalidatePath("/admin/operacion");
+    revalidatePath("/mi-cuenta");
+    return { ok: true as const };
+  } catch {
+    return { ok: false as const, error: "No se pudo verificar la devolución. Intentá nuevamente." };
   }
 }

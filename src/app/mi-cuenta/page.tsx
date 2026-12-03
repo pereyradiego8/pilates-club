@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
+import { canSimulateFixedEnrollment } from "@/lib/mercadopago";
 import { AlumnaPortalClient } from "@/components/portal/AlumnaPortalClient";
 import { getAlumnaPortalData } from "@/server/queries/booking-portal";
 
@@ -28,18 +29,18 @@ export default async function MiCuentaPage({
 
   if (params.suscripcion === "activa") {
     initialBanner =
-      "¡Tu Horario Fijo semanal quedó activado con éxito! El próximo débito automático quedó programado 10 días antes del cierre de tu ciclo.";
+      "Consultá acá el estado de tu horario fijo y la fecha de tu próximo débito.";
     initialTab = "FIJO";
   } else if (params.pago === "aprobado") {
     initialBanner =
-      "¡Pago acreditado automáticamente! Tus sesiones y vouchers adicionales ya están listos para usar.";
-    initialTab = portalData.vouchers.length > 0 ? "COMPRAS" : "RESERVAS";
+      "Consultá en Mis compras el estado del pago y de la acreditación.";
+    initialTab = "COMPRAS";
   } else if (params.pago === "revision") {
     initialBanner =
-      "Recibimos tu aviso de transferencia. Al validarse en administración se acreditarán tus sesiones automáticamente.";
+      "Consultá en Mis compras si tu transferencia está en revisión o acreditada.";
     initialTab = "COMPRAS";
   } else if (params.reservadas) {
-    initialBanner = `¡Listo! Confirmamos tus ${params.reservadas} turnos seleccionados.`;
+    initialBanner = "Tus turnos confirmados aparecen en Mis reservas.";
   }
 
   return (
@@ -68,6 +69,7 @@ export default async function MiCuentaPage({
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-8 py-8">
         <AlumnaPortalClient
           data={portalData}
+          canSimulateFixedEnrollment={canSimulateFixedEnrollment()}
           initialBanner={initialBanner}
           initialTab={initialTab}
         />

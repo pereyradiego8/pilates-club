@@ -1,3 +1,4 @@
+import { readStagingSession, stagingAuthRequested, stagingCookie } from "@/lib/staging-auth";
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 
@@ -30,4 +31,10 @@ export async function createSupabaseServerClient() {
       },
     }
   );
+}
+
+export async function getSessionUser() {
+  if (stagingAuthRequested()) return readStagingSession((await cookies()).get(stagingCookie)?.value);
+  const supabase = await createSupabaseServerClient();
+  return (await supabase.auth.getUser()).data.user;
 }

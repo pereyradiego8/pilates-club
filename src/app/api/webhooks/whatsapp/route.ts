@@ -1,8 +1,11 @@
+import { recordWhatsAppDelivery } from "@/server/services/notifications";
+import { integrationMode, isStaging, providerSetting } from "@/lib/integration-env";
 import { createHmac, timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { users } from "@/db/schema";
+import { users, webhookEvents } from "@/db/schema";
+import { z } from "zod";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
 
 function isValidMetaSignature(
@@ -37,7 +40,7 @@ export async function GET(request: Request) {
   const mode = searchParams.get("hub.mode");
   const token = searchParams.get("hub.verify_token");
   const challenge = searchParams.get("hub.challenge");
-  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN;
+  const verifyToken = providerSetting("WHATSAPP", "WHATSAPP_VERIFY_TOKEN");
 
   if (mode === "subscribe" && verifyToken && token === verifyToken) {
     return new Response(challenge ?? "", { status: 200 });
@@ -45,6 +48,23 @@ export async function GET(request: Request) {
 
   return NextResponse.json({ error: "Verification failed" }, { status: 403 });
 }
+
+const optOutMessage = z.object({
+  id: z.string().min(1).max(512),
+  from: z.string().regex(/^[1-9][0-9]{6,14}$/),
+  text: z.object({ body: z.string().trim().toUpperCase().pipe(z.enum(["BAJA", "STOP", "CANCELAR AVISOS"])) }),
+});
+
+const webhookPayload = z.object({
+  entry: z.array(z.object({
+    changes: z.array(z.object({
+      value: z.object({
+        messages: z.array(z.unknown()).optional(),
+        statuses: z.array(z.object({ id: z.string().min(1), status: z.string() })).optional(),
+      }).optional(),
+    })).optional(),
+  })).optional(),
+});
 
 /**
  * POST: Recepción de mensajes entrantes y baja de notificaciones solicitada por la alumna.
@@ -55,57 +75,70 @@ export async function POST(request: Request) {
   const signatureValid = isValidMetaSignature(
     rawBody,
     request.headers.get("x-hub-signature-256"),
-    process.env.WHATSAPP_APP_SECRET ?? ""
+    (isStaging() && integrationMode("WHATSAPP") === "mock"
+      ? process.env.PILATES_STAGING_WHATSAPP_APP_SECRET
+      : providerSetting("WHATSAPP", "WHATSAPP_APP_SECRET")) ?? ""
   );
 
-  if (process.env.NODE_ENV === "production" && !signatureValid) {
+  if (!signatureValid) {
     return NextResponse.json(
       { error: "Invalid WhatsApp webhook signature" },
       { status: 401 }
     );
   }
 
-  let payload: {
-    entry?: Array<{
-      changes?: Array<{
-        value?: {
-          messages?: Array<{
-            from?: string;
-            text?: { body?: string };
-          }>;
-        };
-      }>;
-    }>;
-  };
-
+  let body: unknown;
   try {
-    payload = JSON.parse(rawBody);
+    body = JSON.parse(rawBody);
   } catch {
     return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
   }
+  const parsed = webhookPayload.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json({ error: "Invalid WhatsApp payload" }, { status: 400 });
+  }
 
   if (!isDatabaseConfigured()) {
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ error: "Webhook de WhatsApp sin base configurada." }, { status: 503 });
   }
 
   try {
-    for (const entry of payload?.entry ?? []) {
-      for (const change of entry?.changes ?? []) {
-        for (const msg of change?.value?.messages ?? []) {
-          const fromDigits = String(msg?.from ?? "");
-          const textBody = String(msg?.text?.body ?? "")
-            .trim()
-            .toUpperCase();
-
-          if (
-            fromDigits &&
-            ["BAJA", "STOP", "CANCELAR AVISOS"].includes(textBody)
-          ) {
-            await db
-              .update(users)
-              .set({ whatsappOptIn: false, whatsappOptInAt: null })
-              .where(eq(users.phoneE164, `+${fromDigits}`));
+    for (const entry of parsed.data.entry ?? []) {
+      for (const change of entry.changes ?? []) {
+        for (const receipt of change.value?.statuses ?? []) {
+          if (receipt.status === "delivered" || receipt.status === "read") {
+            await recordWhatsAppDelivery(receipt.id, "DELIVERED");
+          } else if (receipt.status === "failed") {
+            await recordWhatsAppDelivery(receipt.id, "DELIVERY_FAILED");
           }
+        }
+        for (const message of change.value?.messages ?? []) {
+          const optOut = optOutMessage.safeParse(message);
+          if (!optOut.success) continue;
+          const { id, from, text } = optOut.data;
+
+          await db.transaction(async (tx) => {
+            const [event] = await tx.insert(webhookEvents).values({
+              provider: "WHATSAPP",
+              externalEventId: `whatsapp:opt-out:${id}`,
+              eventTopic: "WHATSAPP_OPT_OUT",
+              resourceId: id,
+              signatureValid: true,
+              payload: { command: text.body },
+              status: "PROCESSING",
+            }).onConflictDoNothing({ target: webhookEvents.externalEventId })
+              .returning({ id: webhookEvents.id });
+            if (!event) return;
+
+            const affected = await tx.update(users)
+              .set({ whatsappOptIn: false, whatsappOptInAt: null })
+              .where(and(eq(users.phoneE164, `+${from}`), eq(users.whatsappOptIn, true)))
+              .returning({ id: users.id });
+            await tx.update(webhookEvents).set({
+              status: "PROCESSED",
+              payload: { command: text.body, affectedUserIds: affected.map((user) => user.id) },
+            }).where(eq(webhookEvents.id, event.id));
+          });
         }
       }
     }

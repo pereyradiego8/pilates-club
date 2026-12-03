@@ -1,7 +1,11 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { transferReceiptPath } from "@/lib/transfer-receipt";
+import { voucherStatusLabel } from "@/lib/vouchers";
+
+import { useEffect, useState, useTransition } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   Calendar,
@@ -18,6 +22,7 @@ import {
 } from "lucide-react";
 import { TermsAcceptanceCheckbox } from "@/components/legal/TermsAcceptanceCheckbox";
 import {
+  CANCELLATION_WINDOW_HOURS,
   evaluateSixHourCancellation,
   formatCurrencyARS,
   formatDateAR,
@@ -44,6 +49,7 @@ const DAY_NAMES = [
 ];
 
 interface PortalProps {
+  canSimulateFixedEnrollment: boolean;
   initialBanner?: string | null;
   initialTab?: "RESERVAS" | "PACKS" | "FIJO" | "COMPRAS" | "WHATSAPP";
   data: {
@@ -94,6 +100,7 @@ interface PortalProps {
       paymentMethod?: string;
       paymentStatus: string;
       termsVersion: number;
+      hasTransferReceipt?: boolean;
       createdAtIso: string;
     }>;
     vouchers: Array<{
@@ -146,9 +153,11 @@ interface PortalProps {
 
 export function AlumnaPortalClient({
   data,
+  canSimulateFixedEnrollment,
   initialBanner,
   initialTab = "RESERVAS",
 }: PortalProps) {
+  const router = useRouter();
   const [tab, setTab] = useState<
     "RESERVAS" | "PACKS" | "FIJO" | "COMPRAS" | "WHATSAPP"
   >(initialTab);
@@ -167,15 +176,21 @@ export function AlumnaPortalClient({
       ""
   );
   const [chosenFixedSlotIds, setChosenFixedSlotIds] = useState<string[]>([]);
-  const [fixedTermsAccepted, setFixedTermsAccepted] = useState(false);
+  const [purchaseConsent, setPurchaseConsent] = useState("");
+  const [slotConsent, setSlotConsent] = useState("");
+  const fixedPurchaseKey = JSON.stringify([fixedPackId, data.terms.versionNumber]);
+  const fixedBookingKey = JSON.stringify([fixedPackId, [...chosenFixedSlotIds].sort(), data.terms.versionNumber]);
+  const fixedTermsAccepted = data.terms.versionNumber > 0 && purchaseConsent === fixedPurchaseKey;
+  const fixedBookingAccepted = data.terms.versionNumber > 0 && slotConsent === fixedBookingKey;
   const [newCardInput, setNewCardInput] = useState("");
 
   // Estado formulario WhatsApp & perfil
   const [fullName, setFullName] = useState(data.profile.fullName);
   const [phone, setPhone] = useState(data.profile.phoneE164);
-  const [optIn, setOptIn] = useState(data.profile.whatsappOptIn);
+  const [optInChange, setOptInChange] = useState<boolean>();
   const [notes, setNotes] = useState(data.profile.emergencyNotes);
 
+  const [cancellationTick, refreshCancellationClock] = useState(0);
   const now = new Date();
   const upcomingBookings = data.bookings.filter(
     (b) => b.status === "CONFIRMED" && new Date(b.startsAtIso) > now
@@ -184,11 +199,22 @@ export function AlumnaPortalClient({
     (b) => !(b.status === "CONFIRMED" && new Date(b.startsAtIso) > now)
   );
 
+  const nextCancellationChange = upcomingBookings.reduce((next, booking) => {
+    const boundary = Date.parse(booking.startsAtIso) - CANCELLATION_WINDOW_HOURS * 3_600_000 + 1;
+    return boundary > now.getTime() ? Math.min(next, boundary) : next;
+  }, Infinity);
+
+  useEffect(() => {
+    if (!Number.isFinite(nextCancellationChange)) return;
+    const timer = window.setTimeout(
+      () => refreshCancellationClock((tick) => tick + 1),
+      Math.min(2_147_483_647, Math.max(0, nextCancellationChange - Date.now())),
+    );
+    return () => window.clearTimeout(timer);
+  }, [nextCancellationChange, cancellationTick]);
+
   const cancelPreview = confirmCancelBooking
-    ? evaluateSixHourCancellation(
-        new Date(confirmCancelBooking.startsAtIso),
-        new Date()
-      )
+    ? evaluateSixHourCancellation(new Date(confirmCancelBooking.startsAtIso), now)
     : null;
 
   const selectedFixedPackObj = data.fixedEligiblePacks.find(
@@ -207,7 +233,7 @@ export function AlumnaPortalClient({
   };
 
   const handleStartFixedSubscription = () => {
-    if (!selectedFixedPackObj || !fixedTermsAccepted) return;
+    if (!selectedFixedPackObj || !fixedTermsAccepted || !fixedBookingAccepted) return;
     startTransition(async () => {
       const res = await fetch("/api/checkout/create-session", {
         method: "POST",
@@ -217,10 +243,16 @@ export function AlumnaPortalClient({
           fixedSlotIds: chosenFixedSlotIds,
           paymentMethod: "MERCADOPAGO",
           acceptedTermsVersion: data.terms.versionNumber,
+          acceptedBookingTermsVersion: data.terms.versionNumber,
         }),
       });
       const json = await res.json();
       if (!res.ok) {
+        if (json.code === "TERMS_CHANGED") {
+          setPurchaseConsent("");
+          setSlotConsent("");
+          router.refresh();
+        }
         setFeedback(json.error ?? "No se pudo iniciar la suscripción.");
         return;
       }
@@ -336,8 +368,8 @@ export function AlumnaPortalClient({
                           }`}
                         >
                           {evalNow.recoversSession
-                            ? "Cancelación con recupero habilitada (>= 6 hs)"
-                            : "Menos de 6 hs: cancelar consume la sesión"}
+                            ? "6 h o más: si cancelás, recuperás la sesión"
+                            : "Menos de 6 h: si cancelás, perdés la sesión"}
                         </span>
                         <h3 className="text-2xl font-serif">
                           {b.disciplineName}
@@ -382,9 +414,9 @@ export function AlumnaPortalClient({
                     </div>
                     <span className="rounded-pill bg-canvas border border-border px-2.5 py-0.5 text-[11px] text-ink-muted">
                       {b.status === "CANCELLED_EARLY_RECOVERED"
-                        ? "Cancelada >= 6 hs (sesión recuperada)"
+                        ? "Cancelada con 6 h o más (sesión recuperada)"
                         : b.status === "CANCELLED_LATE_FORFEITED"
-                        ? "Cancelada < 6 hs (sesión consumida)"
+                        ? "Cancelada con menos de 6 h (sesión consumida)"
                         : b.status === "ATTENDED"
                         ? "Asistió"
                         : b.status}
@@ -698,6 +730,12 @@ export function AlumnaPortalClient({
                 )}
               </div>
             </div>
+          ) : !canSimulateFixedEnrollment ? (
+            <div className="card-editorial p-5 space-y-3">
+              <h2 className="font-serif text-2xl">Mi horario fijo</h2>
+              <p>Las nuevas adhesiones a débito automático todavía no están habilitadas.</p>
+              <Link href="/reservar?demo=1" className="btn-secondary">Probar la agenda de ejemplo</Link>
+            </div>
           ) : (
             <div className="card-editorial p-6 sm:p-8 space-y-6 max-w-3xl">
               <div className="space-y-2">
@@ -796,15 +834,24 @@ export function AlumnaPortalClient({
                 versionNumber={data.terms.versionNumber}
                 title={data.terms.title}
                 contentMarkdown={data.terms.contentMarkdown}
+                purpose="la compra"
                 checked={fixedTermsAccepted}
-                onCheckedChange={setFixedTermsAccepted}
+                onCheckedChange={(checked) => setPurchaseConsent(checked ? fixedPurchaseKey : "")}
+              />
+              <TermsAcceptanceCheckbox
+                versionNumber={data.terms.versionNumber}
+                title={data.terms.title}
+                contentMarkdown={data.terms.contentMarkdown}
+                purpose="la reserva"
+                checked={fixedBookingAccepted}
+                onCheckedChange={(checked) => setSlotConsent(checked ? fixedBookingKey : "")}
               />
 
               <button
                 type="button"
                 disabled={
                   isPending ||
-                  !fixedTermsAccepted ||
+                  !fixedTermsAccepted || !fixedBookingAccepted ||
                   chosenFixedSlotIds.length !== requiredWeeklySlots
                 }
                 onClick={handleStartFixedSubscription}
@@ -851,7 +898,7 @@ export function AlumnaPortalClient({
                       </p>
                       <p className="text-[11px] text-ink-muted">
                         Válido hasta {formatDateAR(v.expiresAtIso, "d MMM yyyy")} ·{" "}
-                        {v.status === "REDEEMED" ? "Canjeado" : "Disponible"}
+                        {voucherStatusLabel(v.status, v.expiresAtIso)}
                       </p>
                     </div>
                     <Link
@@ -889,6 +936,9 @@ export function AlumnaPortalClient({
                         {formatDateAR(o.createdAtIso, "d 'de' MMMM yyyy")} · T&C
                         aceptados v{o.termsVersion}
                       </p>
+                      {o.hasTransferReceipt && <a className="underline" href={transferReceiptPath(o.id)}>
+                        Descargar comprobante
+                      </a>}
                     </div>
                     <div className="text-right">
                       <p className="font-semibold text-sm text-ink">
@@ -903,7 +953,10 @@ export function AlumnaPortalClient({
                       >
                         {o.paymentStatus === "UNDER_REVIEW"
                           ? "En revisión"
-                          : o.paymentStatus}
+                          : ["COUPON_PAYMENT_REVIEW", "FIXED_PAYMENT_REVIEW"].includes(o.paymentStatus)
+                            ? "Pago recibido · el estudio está revisando tu compra"
+                            : o.paymentStatus === "REFUNDED" ? "Pago devuelto"
+                            : o.paymentStatus === "TRANSFER_REJECTED" ? "Transferencia rechazada" : o.paymentStatus}
                       </span>
                     </div>
                   </div>
@@ -923,9 +976,10 @@ export function AlumnaPortalClient({
               const res = await updateAlumnaPreferencesAction({
                 fullName,
                 phoneE164: phone,
-                whatsappOptIn: optIn,
+                whatsappOptIn: optInChange,
                 emergencyNotes: notes,
               });
+              if (res.ok) setOptInChange(undefined);
               setFeedback(
                 res.ok
                   ? "Preferencias de WhatsApp y perfil guardadas."
@@ -966,8 +1020,8 @@ export function AlumnaPortalClient({
           <label className="flex items-start gap-3 rounded-editorial border border-border bg-canvas/60 p-4 cursor-pointer">
             <input
               type="checkbox"
-              checked={optIn}
-              onChange={(e) => setOptIn(e.target.checked)}
+              checked={optInChange ?? data.profile.whatsappOptIn}
+              onChange={(e) => setOptInChange(e.target.checked)}
               className="mt-0.5 h-5 w-5 accent-[#262523]"
             />
             <span className="text-xs sm:text-sm text-ink leading-relaxed">
@@ -1029,14 +1083,11 @@ export function AlumnaPortalClient({
 
             {cancelPreview.recoversSession ? (
               <div className="rounded-xl bg-status-availableBg border border-status-available/30 p-4 text-xs text-status-available leading-relaxed">
-                Faltan <strong>{cancelPreview.hoursBeforeStart} horas</strong>{" "}
-                (más de 6 horas). <strong>No perdés tu sesión:</strong> volverá automáticamente a quedar disponible a favor en tu pack para que vuelvas a agendarla. Recordá que no se realizan devoluciones de dinero.
+                Faltan <strong>6 h o más</strong>. Si cancelás, recuperás la sesión en tu pack. No hay devolución de dinero.
               </div>
             ) : (
               <div className="rounded-xl bg-status-soldoutBg border border-status-soldout/40 p-4 text-xs text-status-soldout leading-relaxed">
-                Faltan <strong>{cancelPreview.hoursBeforeStart} horas</strong>{" "}
-                (menos de 6 horas). Según la política del estudio, la cancelación fuera de término{" "}
-                <strong>hace perder la sesión automáticamente</strong> y no admite devolución de dinero.
+                Faltan <strong>menos de 6 h</strong>. Si cancelás, perdés la sesión. No hay devolución de dinero.
               </div>
             )}
 
@@ -1063,8 +1114,8 @@ export function AlumnaPortalClient({
                     }
                     setFeedback(
                       res.recoveredSession
-                        ? "Reserva cancelada con +6 hs: la sesión ya quedó acreditada nuevamente en tu pack."
-                        : "Reserva cancelada con menos de 6 hs: el lugar fue liberado y la sesión quedó consumida."
+                        ? "Cancelaste con 6 h o más de anticipación. Recuperaste la sesión en tu pack."
+                        : "Reserva cancelada con menos de 6 h. El lugar fue liberado y la sesión quedó consumida."
                     );
                   })
                 }

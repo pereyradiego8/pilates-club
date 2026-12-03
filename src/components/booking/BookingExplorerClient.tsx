@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { maxTransferReceiptBytes, transferReceiptExtensions } from "@/lib/transfer-receipt";
+import { useEffect, useId, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
+import { BookingDialog } from "./BookingDialog";
 import { useRouter } from "next/navigation";
 import { format } from "date-fns";
 import { es } from "date-fns/locale";
@@ -20,6 +22,11 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
+import { loginUrl } from "@/lib/auth-return";
+import {
+  classForCart, forgetCheckoutDraft, readCheckoutDraft, reconcileCheckoutDraft,
+  rememberCheckoutInTab, saveCheckoutDraft, type CheckoutDraft,
+} from "@/lib/checkout-draft";
 import { TermsAcceptanceCheckbox } from "@/components/legal/TermsAcceptanceCheckbox";
 import {
   formatCurrencyARS,
@@ -51,7 +58,9 @@ interface BookingExplorerClientProps {
   initialDisciplineSlug: string | null;
   initialCoachSlug: string | null;
   initialPackId: string | null;
+  resumeId: string | null;
   isLiveDb: boolean;
+  allowDemo: boolean;
   isAuthenticated: boolean;
   usableCredits: number;
   disciplines: Array<{ id: string; slug: string; name: string }>;
@@ -87,7 +96,9 @@ export function BookingExplorerClient({
   initialDisciplineSlug,
   initialCoachSlug,
   initialPackId,
+  resumeId,
   isLiveDb,
+  allowDemo,
   isAuthenticated,
   usableCredits,
   disciplines,
@@ -106,18 +117,10 @@ export function BookingExplorerClient({
     selectedPackId,
     addOrRemoveClass,
     removeClass,
+    replaceClasses,
     clearClasses,
     setSelectedPackId,
   } = useBookingCartStore();
-
-  useEffect(() => {
-    setHydrated(true);
-    if (initialPackId) {
-      setSelectedPackId(initialPackId);
-      setCheckoutMode("BUY_PACK");
-      setDrawerOpen(true);
-    }
-  }, [initialPackId, setSelectedPackId]);
 
   const [mode, setMode] = useState<"DISCIPLINE" | "COACH">(initialMode);
   const [selectedDiscipline, setSelectedDiscipline] = useState<string>(
@@ -127,9 +130,15 @@ export function BookingExplorerClient({
     initialCoachSlug ?? coaches[0]?.slug ?? ""
   );
 
+  const matchingSessions = useMemo(() => sessions.filter((session) =>
+    mode === "COACH"
+      ? !selectedCoach || session.coachSlug === selectedCoach
+      : selectedDiscipline === "ALL" || session.disciplineSlug === selectedDiscipline,
+  ), [sessions, mode, selectedCoach, selectedDiscipline]);
+
   const availableDays = useMemo(() => {
     const map = new Map<string, Date>();
-    for (const s of sessions) {
+    for (const s of matchingSessions) {
       const arDate = toArgentinaTime(s.startsAtIso);
       const key = format(arDate, "yyyy-MM-dd");
       if (!map.has(key)) map.set(key, arDate);
@@ -140,16 +149,24 @@ export function BookingExplorerClient({
       dayNum: format(arDate, "d"),
       monthLabel: format(arDate, "MMM", { locale: es }),
     }));
-  }, [sessions]);
+  }, [matchingSessions]);
 
-  const [selectedDateKey, setSelectedDateKey] = useState<string>(
+  const [preferredDateKey, setSelectedDateKey] = useState<string>(
     availableDays[0]?.key ?? ""
   );
+  const selectedDateKey = availableDays.some((day) => day.key === preferredDateKey)
+    ? preferredDateKey : availableDays[0]?.key ?? "";
   const [detailSession, setDetailSession] = useState<ExplorerClassCard | null>(
     null
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [termsAccepted, setTermsAccepted] = useState(false);
+  const checkoutTitleId = useId();
+  const detailTitleId = useId();
+  const checkoutButton = useRef<HTMLButtonElement>(null);
+  const checkoutOpener = useRef<HTMLButtonElement | null>(null);
+  const detailOpener = useRef<HTMLButtonElement | null>(null);
+  const [acceptedPurchase, setAcceptedPurchase] = useState("");
+  const [acceptedBooking, setAcceptedBooking] = useState("");
 
   // Estado de Cupón, Upsells Spa y Método de Pago
   const [couponInput, setCouponInput] = useState("");
@@ -157,13 +174,16 @@ export function BookingExplorerClient({
     code: string;
     discountArs: number;
     label: string;
+    packId: string;
+    subtotal: number;
   } | null>(null);
+  const [couponRequest, setCouponRequest] = useState<{ code: string } | null>(null);
   const [couponFeedback, setCouponFeedback] = useState<string | null>(null);
   const [addonQtyMap, setAddonQtyMap] = useState<Record<string, number>>({});
   const [paymentMethod, setPaymentMethod] = useState<
     "MERCADOPAGO" | "BANK_TRANSFER"
   >("MERCADOPAGO");
-  const [transferRef, setTransferRef] = useState("");
+  const [transferReceipt, setTransferReceipt] = useState<File | null>(null);
 
   const [checkoutMode, setCheckoutMode] = useState<"USE_CREDITS" | "BUY_PACK">(
     usableCredits > 0 && !initialPackId ? "USE_CREDITS" : "BUY_PACK"
@@ -178,32 +198,67 @@ export function BookingExplorerClient({
     packs.find((p) => p.sessionsCount === 8)?.id ??
     packs[0]?.id ??
     "";
-  const chosenPackObj = packs.find((p) => p.id === activePackId) ?? packs[0];
+  const chosenPackObj = packs.find((p) => p.id === activePackId);
+  const restoredId = useRef<string | null>(null);
+  const openedPack = useRef<string | null>(null);
+  const [resumedDraft, setResumedDraft] = useState<string | null>(null);
+  const [reviewNotice, setReviewNotice] = useState("");
+
+  useEffect(() => {
+    setHydrated(true);
+    if (resumeId && isAuthenticated) {
+      if (restoredId.current === resumeId) return;
+      restoredId.current = resumeId;
+      setDrawerOpen(true);
+      setAcceptedPurchase("");
+      setAcceptedBooking("");
+      const saved = readCheckoutDraft(resumeId);
+      if (saved) {
+        setResumedDraft(resumeId);
+        const { draft } = saved;
+        const { items, extras, changed } = reconcileCheckoutDraft(draft, sessions, addons);
+        replaceClasses(items);
+        setCheckoutMode(draft.mode);
+        setSelectedPackId(draft.packId || null);
+        setAddonQtyMap(extras);
+        setCouponInput(draft.coupon);
+        setCouponRequest(draft.coupon ? { code: draft.coupon } : null);
+        const selectedPlan = packs.find((p) => p.id === draft.packId);
+        const transferAllowed = isLiveDb && selectedPlan?.allowBankTransfer && items.length === 0;
+        setPaymentMethod(transferAllowed ? draft.payment : "MERCADOPAGO");
+        setTransferReceipt(null);
+        const message = draft.mode === "BUY_PACK" && !selectedPlan ? "El pack que habías elegido ya no está disponible. Elegí otro para continuar."
+          : changed ? "Actualizamos tu selección. Algunos turnos o extras ya no están disponibles en la cantidad elegida."
+          : "Retomaste tu selección. Revisá el resumen antes de confirmar.";
+        setReviewNotice(message);
+      } else {
+        if (initialPackId) {
+          setCheckoutMode("BUY_PACK");
+          setSelectedPackId(initialPackId);
+        }
+        setReviewNotice("No encontramos el borrador en este navegador. Revisá tu selección antes de continuar.");
+      }
+      return;
+    }
+    if (initialPackId && openedPack.current !== initialPackId) {
+      openedPack.current = initialPackId;
+      setSelectedPackId(initialPackId);
+      setCheckoutMode("BUY_PACK");
+      setDrawerOpen(true);
+    }
+  }, [resumeId, isAuthenticated, isLiveDb, initialPackId, sessions, addons, packs, replaceClasses, setSelectedPackId]);
 
   // Si cambia a un pack que no permite transferencia, forzamos MERCADOPAGO
   useEffect(() => {
-    if (!chosenPackObj?.allowBankTransfer && paymentMethod === "BANK_TRANSFER") {
+    if ((!isLiveDb || !chosenPackObj?.allowBankTransfer || cartItems.length > 0) && paymentMethod === "BANK_TRANSFER") {
       setPaymentMethod("MERCADOPAGO");
+      setTransferReceipt(null);
     }
-  }, [chosenPackObj, paymentMethod]);
+  }, [chosenPackObj, isLiveDb, paymentMethod, cartItems.length]);
 
-  const filteredSessions = useMemo(() => {
-    return sessions.filter((s) => {
-      const dateKey = format(toArgentinaTime(s.startsAtIso), "yyyy-MM-dd");
-      if (mode === "COACH") {
-        if (selectedCoach && s.coachSlug !== selectedCoach) return false;
-        return selectedDateKey ? dateKey === selectedDateKey : true;
-      } else {
-        if (
-          selectedDiscipline !== "ALL" &&
-          s.disciplineSlug !== selectedDiscipline
-        ) {
-          return false;
-        }
-        return selectedDateKey ? dateKey === selectedDateKey : true;
-      }
-    });
-  }, [sessions, mode, selectedCoach, selectedDiscipline, selectedDateKey]);
+  const filteredSessions = matchingSessions.filter(
+    (session) => format(toArgentinaTime(session.startsAtIso), "yyyy-MM-dd") === selectedDateKey,
+  );
 
   const cartIds = useMemo(
     () => new Set(hydrated ? cartItems.map((c) => c.classSessionId) : []),
@@ -212,9 +267,10 @@ export function BookingExplorerClient({
 
   // Cálculo de totales en vivo en el Checkout (Pack - Cupón + Extras Spa)
   const packPriceArs = chosenPackObj?.priceArs ?? 0;
-  const discountArs = appliedCoupon
-    ? Math.min(packPriceArs, appliedCoupon.discountArs)
-    : 0;
+  const currentCoupon = appliedCoupon?.packId === activePackId && appliedCoupon.subtotal === packPriceArs &&
+    appliedCoupon.code === couponInput.trim().toUpperCase() ? appliedCoupon : null;
+  const couponReady = !couponInput.trim() || Boolean(currentCoupon);
+  const discountArs = currentCoupon ? Math.min(packPriceArs, currentCoupon.discountArs) : 0;
   const addonsTotalArs = addons.reduce((acc, addon) => {
     const qty = addonQtyMap[addon.id] ?? 0;
     return acc + addon.priceArs * qty;
@@ -222,34 +278,69 @@ export function BookingExplorerClient({
   const finalCheckoutTotalArs =
     Math.max(0, packPriceArs - discountArs) + addonsTotalArs;
 
-  const handleApplyCoupon = async () => {
-    setCouponFeedback(null);
-    if (!couponInput.trim() || !chosenPackObj) return;
-    try {
-      const res = await fetch("/api/checkout/validate-coupon", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          code: couponInput,
-          subtotalArs: chosenPackObj.priceArs,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setAppliedCoupon(null);
-        setCouponFeedback(data.error ?? "Cupón inválido.");
-        return;
+  const bookingKey = JSON.stringify([terms.versionNumber, cartItems.map((item) => item.classSessionId).sort()]);
+  const purchaseKey = JSON.stringify([terms.versionNumber, activePackId, addonQtyMap, currentCoupon?.code, paymentMethod, finalCheckoutTotalArs]);
+  const bookingAccepted = terms.versionNumber > 0 && acceptedBooking === bookingKey;
+  const purchaseAccepted = terms.versionNumber > 0 && acceptedPurchase === purchaseKey;
+
+  useEffect(() => {
+    if (!couponRequest || !chosenPackObj) return;
+    const controller = new AbortController();
+    const code = couponRequest.code;
+    setAppliedCoupon(null);
+    setCouponFeedback("Verificando el cupón…");
+    async function validate() {
+      try {
+        const res = await fetch("/api/checkout/validate-coupon", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code, subtotalArs: packPriceArs }),
+          signal: controller.signal,
+        });
+        const data = await res.json();
+        if (controller.signal.aborted) return;
+        if (!res.ok) {
+          setCouponFeedback(data.error ?? "Cupón inválido.");
+          return;
+        }
+        setAppliedCoupon({ code: data.code, discountArs: data.discountArs, label: data.label, packId: activePackId, subtotal: packPriceArs });
+        setCouponFeedback(`Aplicado · ${data.label}`);
+      } catch {
+        if (!controller.signal.aborted) setCouponFeedback("No se pudo verificar el cupón. Volvé a aplicarlo.");
       }
-      setAppliedCoupon({
-        code: data.code,
-        discountArs: data.discountArs,
-        label: data.label,
-      });
-      setCouponFeedback(`¡Aplicado! ${data.label}`);
-    } catch {
-      setCouponFeedback("No se pudo verificar el cupón.");
     }
-  };
+    void validate();
+    return () => controller.abort();
+  }, [couponRequest, activePackId, packPriceArs, chosenPackObj]);
+
+  const checkoutDraft = useMemo<CheckoutDraft>(() => ({
+    mode: checkoutMode,
+    packId: activePackId,
+    sessionIds: cartItems.map((item) => item.classSessionId),
+    extras: addonQtyMap,
+    coupon: couponInput.trim(),
+    payment: paymentMethod,
+  }), [checkoutMode, activePackId, cartItems, addonQtyMap, couponInput, paymentMethod]);
+
+  useEffect(() => {
+    if (drawerOpen && resumedDraft) rememberCheckoutInTab(resumedDraft, checkoutDraft, "");
+  }, [resumedDraft, drawerOpen, checkoutDraft]);
+
+  function closeCheckout() {
+    setDrawerOpen(false);
+    setTransferReceipt(null);
+    if (resumedDraft) forgetCheckoutDraft(resumedDraft);
+    setResumedDraft(null);
+    setReviewNotice("");
+    const url = new URL(window.location.href);
+    url.searchParams.delete("retomar");
+    url.searchParams.delete("pack");
+    window.history.replaceState(window.history.state, "", url);
+  }
+
+  function continueAfterLogin() {
+    router.push(loginUrl(saveCheckoutDraft(checkoutDraft, "")));
+  }
 
   const updateAddonQty = (addonId: string, delta: number, maxQty: number) => {
     setAddonQtyMap((prev) => {
@@ -264,16 +355,7 @@ export function BookingExplorerClient({
 
   const handleToggleClass = (session: ExplorerClassCard) => {
     setToast(null);
-    const res = addOrRemoveClass({
-      classSessionId: session.id,
-      disciplineSlug: session.disciplineSlug,
-      disciplineName: session.disciplineName,
-      coachSlug: session.coachSlug,
-      coachName: session.coachName,
-      startsAtIso: session.startsAtIso,
-      endsAtIso: session.endsAtIso,
-      durationMinutes: session.durationMinutes,
-    });
+    const res = addOrRemoveClass(classForCart(session));
 
     if (res.action === "OVERLAP_ERROR") {
       setToast({
@@ -297,8 +379,14 @@ export function BookingExplorerClient({
     });
   };
 
+  const refreshTerms = () => {
+    setAcceptedBooking("");
+    setAcceptedPurchase("");
+    router.refresh();
+  };
+
   const handleConfirmWithExistingPacks = () => {
-    if (!termsAccepted) return;
+    if (!bookingAccepted) return;
     setToast(null);
 
     startTransition(async () => {
@@ -308,19 +396,24 @@ export function BookingExplorerClient({
       });
 
       if (!res.ok) {
+        if ("authenticationRequired" in res && res.authenticationRequired) {
+          continueAfterLogin();
+          return;
+        }
+        if ("code" in res && res.code === "TERMS_CHANGED") refreshTerms();
         setToast({ type: "err", text: res.error });
         return;
       }
 
       clearClasses();
-      setDrawerOpen(false);
+      closeCheckout();
       router.push(`/mi-cuenta?reservadas=${res.bookedCount}`);
       router.refresh();
     });
   };
 
   const handleProceedToCheckout = async () => {
-    if (!termsAccepted || !activePackId) return;
+    if (!purchaseAccepted || !couponReady || (cartItems.length && !bookingAccepted) || !chosenPackObj) return;
     setToast(null);
 
     const addonsSelected = Object.entries(addonQtyMap)
@@ -329,24 +422,36 @@ export function BookingExplorerClient({
 
     startTransition(async () => {
       try {
-        const res = await fetch("/api/checkout/create-session", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            packPlanId: activePackId,
-            cartSessionIds: cartItems.map((c) => c.classSessionId),
-            addonsSelected,
-            couponCode: appliedCoupon?.code ?? (couponInput.trim() || undefined),
-            paymentMethod,
-            transferReference: transferRef.trim() || undefined,
-            acceptedTermsVersion: terms.versionNumber,
-          }),
+        const checkout = JSON.stringify({
+          packPlanId: activePackId,
+          cartSessionIds: cartItems.map((c) => c.classSessionId),
+          addonsSelected,
+          couponCode: currentCoupon?.code,
+          paymentMethod,
+          expectedTotalArs: finalCheckoutTotalArs,
+          acceptedTermsVersion: terms.versionNumber,
+          acceptedBookingTermsVersion: cartItems.length && bookingAccepted ? terms.versionNumber : undefined,
         });
+        let request: RequestInit = { method: "POST", headers: { "Content-Type": "application/json" }, body: checkout };
+        if (paymentMethod === "BANK_TRANSFER") {
+          if (!transferReceipt) return;
+          const form = new FormData();
+          form.set("checkout", checkout);
+          form.set("receipt", transferReceipt);
+          request = { method: "POST", body: form };
+        }
+        const res = await fetch("/api/checkout/create-session", request);
         const data = await res.json();
         if (!res.ok) {
           if (res.status === 401) {
-            router.push("/ingresar?next=/reservar");
+            continueAfterLogin();
             return;
+          }
+          if (data.code === "TERMS_CHANGED") {
+            refreshTerms();
+          } else if (data.code === "QUOTE_CHANGED") {
+            setAcceptedPurchase("");
+            router.refresh();
           }
           setToast({
             type: "err",
@@ -354,6 +459,7 @@ export function BookingExplorerClient({
           });
           return;
         }
+        forgetCheckoutDraft(resumedDraft);
         window.location.href = data.checkoutUrl;
       } catch {
         setToast({ type: "err", text: "Error de conexión al iniciar el pago." });
@@ -376,14 +482,14 @@ export function BookingExplorerClient({
         </div>
       )}
 
-      {toast && (
+      {toast && !drawerOpen && (
         <div
           className={`rounded-editorial border px-4 py-3 text-sm flex items-center justify-between gap-3 ${
             toast.type === "ok"
-              ? "bg-status-availableBg border-status-available/30 text-status-available"
+              ? "bg-status-availableBg border-status-available/30 text-[#3C5B40]"
               : toast.type === "warn"
-              ? "bg-status-waitlistBg border-status-waitlist/40 text-status-waitlist"
-              : "bg-status-soldoutBg border-status-soldout/40 text-status-soldout"
+              ? "bg-status-waitlistBg border-status-waitlist/40 text-[#775400]"
+              : "bg-status-soldoutBg border-status-soldout/40 text-[#7E4232]"
           }`}
         >
           <span>{toast.text}</span>
@@ -436,7 +542,8 @@ export function BookingExplorerClient({
 
           <button
             type="button"
-            onClick={() => setDrawerOpen(true)}
+            ref={checkoutButton}
+            onClick={(event) => { checkoutOpener.current = event.currentTarget; setDrawerOpen(true); }}
             className="btn-primary !min-h-[40px] !px-4 text-xs gap-2"
           >
             <ShoppingBag className="h-3.5 w-3.5" />
@@ -557,11 +664,17 @@ export function BookingExplorerClient({
       {filteredSessions.length === 0 ? (
         <div className="card-editorial p-10 text-center space-y-2">
           <p className="font-serif text-2xl text-ink">
-            No hay turnos programados con este filtro
+            {sessions.length ? "No hay turnos con este filtro" : "Todavía no hay clases publicadas"}
           </p>
           <p className="text-xs text-ink-muted">
-            Probá seleccionando otro día o explorando otra disciplina o Coach.
+            {sessions.length
+              ? "Elegí otra disciplina o Coach para ver fechas disponibles."
+              : "Consultá al estudio cuándo se publica la próxima grilla."}
           </p>
+          {!sessions.length && <div className="flex flex-wrap justify-center gap-2">
+            <Link className="btn-secondary" href="/#contacto">Contactar al estudio</Link>
+            {allowDemo && <Link className="btn-secondary" href="/reservar?demo=1">Ver agenda de ejemplo</Link>}
+          </div>}
         </div>
       ) : (
         <div className="grid gap-3.5 md:grid-cols-2">
@@ -585,15 +698,15 @@ export function BookingExplorerClient({
                       · {formatDateAR(sess.startsAtIso, "EEE d MMM")}
                     </span>
                     {sess.alreadyBookedByMe ? (
-                      <span className="rounded-pill bg-status-availableBg text-status-available px-2.5 py-0.5 text-[11px] font-semibold">
+                      <span className="rounded-pill bg-status-availableBg text-[#3C5B40] px-2.5 py-0.5 text-[11px] font-semibold">
                         Ya reservada
                       </span>
                     ) : isFull ? (
-                      <span className="rounded-pill bg-status-waitlistBg text-status-waitlist px-2.5 py-0.5 text-[11px] font-semibold">
+                      <span className="rounded-pill bg-status-waitlistBg text-[#775400] px-2.5 py-0.5 text-[11px] font-semibold">
                         Completa · Lista de espera ({sess.waitlistCount})
                       </span>
                     ) : (
-                      <span className="rounded-pill bg-status-availableBg text-status-available px-2.5 py-0.5 text-[11px] font-medium">
+                      <span className="rounded-pill bg-status-availableBg text-[#3C5B40] px-2.5 py-0.5 text-[11px] font-medium">
                         {sess.seatsAvailable}{" "}
                         {sess.seatsAvailable === 1
                           ? "última cama"
@@ -619,7 +732,7 @@ export function BookingExplorerClient({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setDetailSession(sess)}
+                      onClick={(event) => { detailOpener.current = event.currentTarget; setDetailSession(sess); }}
                       className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-ink"
                     >
                       <Info className="h-3 w-3" />
@@ -641,7 +754,7 @@ export function BookingExplorerClient({
                       type="button"
                       disabled={isPending || sess.alreadyWaitlistedByMe}
                       onClick={() => handleJoinWaitlist(sess.id)}
-                      className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 rounded-pill border border-status-waitlist/50 bg-status-waitlistBg text-status-waitlist text-xs font-semibold w-full sm:w-auto hover:bg-status-waitlist/15 disabled:opacity-60"
+                      className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 rounded-pill border border-status-waitlist/50 bg-status-waitlistBg text-[#775400] text-xs font-semibold w-full sm:w-auto hover:bg-status-waitlist/15 disabled:opacity-60"
                     >
                       <BellRing className="h-3.5 w-3.5" />
                       {sess.alreadyWaitlistedByMe
@@ -693,7 +806,7 @@ export function BookingExplorerClient({
             </div>
             <button
               type="button"
-              onClick={() => setDrawerOpen(true)}
+              onClick={(event) => { checkoutOpener.current = event.currentTarget; setDrawerOpen(true); }}
               className="btn-primary !min-h-[42px] !px-5 text-xs shrink-0"
             >
               Revisar y confirmar →
@@ -704,30 +817,28 @@ export function BookingExplorerClient({
 
       {/* MODAL DETALLE DE CLASE */}
       {detailSession && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-ink/50 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => setDetailSession(null)}
+        <BookingDialog
+          labelledBy={detailTitleId}
+          opener={detailOpener.current}
+          onDismiss={() => setDetailSession(null)}
+          className="fixed inset-x-0 bottom-0 top-auto m-0 max-h-[85dvh] w-full max-w-none rounded-t-2xl bg-surface p-0 shadow-floating backdrop:bg-ink/50 sm:inset-0 sm:m-auto sm:max-w-md sm:rounded-editorial"
         >
-          <div
-            className="w-full sm:max-w-md rounded-t-2xl sm:rounded-editorial bg-surface border border-border p-6 space-y-4 shadow-floating"
-            onClick={(e) => e.stopPropagation()}
-          >
+          {(dismiss) => <div className="space-y-4 p-6">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <p className="text-xs text-ink-muted capitalize">
                   {formatDateAR(detailSession.startsAtIso)} ·{" "}
                   {formatTimeAR(detailSession.startsAtIso)}
                 </p>
-                <h3 className="text-2xl font-serif mt-0.5">
+                <h3 id={detailTitleId} className="text-2xl font-serif mt-0.5">
                   {detailSession.disciplineName}
                 </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setDetailSession(null)}
-                className="p-1.5 rounded-full hover:bg-canvas"
+                onClick={dismiss}
+                aria-label="Cerrar detalle de clase"
+                className="inline-grid h-11 w-11 shrink-0 place-items-center rounded-full hover:bg-canvas focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -755,44 +866,43 @@ export function BookingExplorerClient({
 
             <button
               type="button"
-              onClick={() => setDetailSession(null)}
+              onClick={dismiss}
               className="btn-secondary w-full"
             >
               Cerrar
             </button>
-          </div>
-        </div>
+          </div>}
+        </BookingDialog>
       )}
 
       {/* DRAWER DE CHECKOUT COMPLETO CON UPSELLS SPA ESTILO PEDIDOSYA + CUPÓN */}
       {drawerOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex justify-end bg-ink/50 backdrop-blur-sm"
-          onClick={() => setDrawerOpen(false)}
+        <BookingDialog
+          labelledBy={checkoutTitleId}
+          opener={checkoutOpener.current ?? checkoutButton.current}
+          onDismiss={closeCheckout}
+          className="fixed inset-y-0 left-auto right-0 m-0 h-dvh max-h-none w-full max-w-xl overflow-hidden border-l border-border bg-surface p-0 shadow-floating backdrop:bg-ink/50"
         >
-          <div
-            className="w-full max-w-xl bg-surface h-full flex flex-col justify-between border-l border-border shadow-floating"
-            onClick={(e) => e.stopPropagation()}
-          >
+          {(dismiss) => <div className="flex h-full flex-col justify-between">
+            {reviewNotice && <p role="status" className="shrink-0 border-b border-border bg-canvas px-5 py-2 text-sm">{reviewNotice}</p>}
             <div className="flex items-center justify-between px-6 py-4 border-b border-border">
               <div>
-                <h2 className="text-2xl font-serif">Tu selección y checkout</h2>
+                <h2 id={checkoutTitleId} className="text-2xl font-serif">Tu selección</h2>
                 <p className="text-xs text-ink-muted">
                   Sesiones disponibles hoy: <strong>{usableCredits}</strong>
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setDrawerOpen(false)}
-                className="p-2 rounded-full hover:bg-canvas"
+                onClick={dismiss}
+                aria-label="Cerrar checkout"
+                className="grid h-11 w-11 shrink-0 place-items-center rounded-full hover:bg-canvas focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
+            <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6">
               {/* 1. Turnos en carrito */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -836,8 +946,8 @@ export function BookingExplorerClient({
                         <button
                           type="button"
                           onClick={() => removeClass(item.classSessionId)}
-                          className="text-status-soldout p-1.5"
-                          aria-label="Quitar turno"
+                          className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-[#7E4232] focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
+                          aria-label={`Quitar turno de ${item.disciplineName} del ${formatDateAR(item.startsAtIso)} a las ${formatTimeAR(item.startsAtIso)}`}
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -947,7 +1057,7 @@ export function BookingExplorerClient({
                             return (
                               <div
                                 key={addon.id}
-                                className={`rounded-xl border p-3 bg-surface flex items-center justify-between gap-3 transition-all ${
+                                className={`rounded-xl border p-3 bg-surface flex flex-wrap items-center justify-between gap-3 transition-all ${
                                   qty > 0
                                     ? "border-ink ring-1 ring-ink"
                                     : "border-border"
@@ -974,53 +1084,29 @@ export function BookingExplorerClient({
                                   </div>
                                 </div>
 
-                                {qty === 0 ? (
+                                <div className="inline-flex shrink-0 items-center gap-1 rounded-pill border border-ink bg-canvas">
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      updateAddonQty(
-                                        addon.id,
-                                        1,
-                                        addon.maxQtyPerOrder
-                                      )
-                                    }
-                                    className="rounded-pill bg-brand hover:bg-brand-hover px-3.5 py-1.5 text-xs font-semibold text-ink shrink-0 transition-colors"
+                                    aria-label={`Quitar una unidad de ${addon.title}`}
+                                    aria-disabled={qty === 0}
+                                    onClick={() => { if (qty > 0) updateAddonQty(addon.id, -1, addon.maxQtyPerOrder); }}
+                                    className="grid h-11 w-11 place-items-center rounded-full text-ink aria-disabled:text-ink-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
                                   >
-                                    + Sumar
+                                    <Minus aria-hidden="true" className="h-4 w-4" />
                                   </button>
-                                ) : (
-                                  <div className="inline-flex items-center gap-2 rounded-pill border border-ink bg-canvas px-2 py-1 shrink-0">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        updateAddonQty(
-                                          addon.id,
-                                          -1,
-                                          addon.maxQtyPerOrder
-                                        )
-                                      }
-                                      className="p-0.5 text-ink"
-                                    >
-                                      <Minus className="h-3.5 w-3.5" />
-                                    </button>
-                                    <span className="text-xs font-semibold w-4 text-center">
-                                      {qty}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        updateAddonQty(
-                                          addon.id,
-                                          1,
-                                          addon.maxQtyPerOrder
-                                        )
-                                      }
-                                      className="p-0.5 text-ink"
-                                    >
-                                      <Plus className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                )}
+                                  <span role="status" aria-label={`Cantidad de ${addon.title}`} className="w-4 text-center text-xs font-semibold">
+                                    {qty}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Sumar una unidad de ${addon.title}`}
+                                    aria-disabled={qty >= addon.maxQtyPerOrder}
+                                    onClick={() => { if (qty < addon.maxQtyPerOrder) updateAddonQty(addon.id, 1, addon.maxQtyPerOrder); }}
+                                    className="grid h-11 w-11 place-items-center rounded-full text-ink aria-disabled:text-ink-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
+                                  >
+                                    <Plus aria-hidden="true" className="h-4 w-4" />
+                                  </button>
+                                </div>
                               </div>
                             );
                           })}
@@ -1030,34 +1116,41 @@ export function BookingExplorerClient({
 
                     {/* Cupón de descuento con validación instantánea */}
                     <div className="space-y-1.5">
-                      <label className="text-[11px] uppercase tracking-wider text-ink-muted font-medium flex items-center gap-1">
+                      <label htmlFor="checkout-coupon" className="text-[11px] uppercase tracking-wider text-ink-muted font-medium flex items-center gap-1">
                         <Tag className="h-3 w-3" />
                         Código de descuento (opcional)
                       </label>
                       <div className="flex gap-2">
                         <input
+                          id="checkout-coupon"
                           value={couponInput}
-                          onChange={(e) => setCouponInput(e.target.value)}
+                          onChange={(e) => {
+                            setCouponInput(e.target.value);
+                            setCouponRequest(null);
+                            setAppliedCoupon(null);
+                            setCouponFeedback(e.target.value.trim() ? "Aplicá el cupón para actualizar el total." : null);
+                          }}
                           placeholder="Ej. BIENVENIDA10"
                           className="flex-1 rounded-xl border border-border bg-canvas/50 px-3.5 py-2 text-xs uppercase"
                         />
                         <button
                           type="button"
-                          onClick={handleApplyCoupon}
+                          disabled={!couponInput.trim()}
+                          onClick={() => setCouponRequest({ code: couponInput.trim() })}
                           className="btn-secondary !min-h-[36px] !px-4 !py-1.5 text-xs"
                         >
                           Aplicar
                         </button>
                       </div>
                       {couponFeedback && (
-                        <p className="text-[11px] text-status-available font-medium">
+                        <p role="status" className="text-[11px] text-status-available font-medium">
                           {couponFeedback}
                         </p>
                       )}
                     </div>
 
                     {/* Opción secundaria de transferencia SOLO si la dueña la activó en este pack */}
-                    {chosenPackObj?.allowBankTransfer && (
+                    {isLiveDb && chosenPackObj?.allowBankTransfer && cartItems.length === 0 && (
                       <div className="rounded-xl border border-border bg-canvas/40 p-3.5 space-y-2.5">
                         <p className="text-xs font-semibold text-ink">
                           Medio de pago habilitado para este pack
@@ -1065,7 +1158,7 @@ export function BookingExplorerClient({
                         <div className="grid grid-cols-2 gap-2 text-xs">
                           <button
                             type="button"
-                            onClick={() => setPaymentMethod("MERCADOPAGO")}
+                            onClick={() => { setPaymentMethod("MERCADOPAGO"); setTransferReceipt(null); }}
                             className={`rounded-lg border p-2 font-medium ${
                               paymentMethod === "MERCADOPAGO"
                                 ? "border-ink bg-surface"
@@ -1087,13 +1180,23 @@ export function BookingExplorerClient({
                           </button>
                         </div>
                         {paymentMethod === "BANK_TRANSFER" && (
-                          <input
-                            required
-                            value={transferRef}
-                            onChange={(e) => setTransferRef(e.target.value)}
-                            placeholder="Pegá nro. de comprobante o link al recibo (Alias: PILATES.CLUB.CABA)"
-                            className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-xs"
-                          />
+                          <label className="block space-y-1">
+                            <span>Comprobante de transferencia (PDF, JPG o PNG, hasta 2 MB)</span>
+                            <input
+                              type="file"
+                              accept={Object.keys(transferReceiptExtensions).join(",")}
+                              onChange={(event) => {
+                                const file = event.target.files?.[0];
+                                const valid = file && file.size > 0 && file.size <= maxTransferReceiptBytes &&
+                                  Object.hasOwn(transferReceiptExtensions, file.type);
+                                setTransferReceipt(valid ? file : null);
+                                if (file && !valid) event.target.value = "";
+                                setToast(file && !valid ? { type: "err", text: "Elegí un PDF, JPG o PNG de hasta 2 MB." } : null);
+                              }}
+                              className="w-full rounded-lg border border-border bg-canvas/50 px-3 py-2 text-xs"
+                            />
+                            <span className="block text-ink-muted">Alias: PILATES.CLUB.CABA</span>
+                          </label>
                         )}
                       </div>
                     )}
@@ -1126,29 +1229,39 @@ export function BookingExplorerClient({
               </div>
 
               {/* Aceptación obligatoria de Términos y Condiciones */}
-              <TermsAcceptanceCheckbox
+              {checkoutMode === "BUY_PACK" && <TermsAcceptanceCheckbox
+                purpose="la compra"
                 versionNumber={terms.versionNumber}
                 title={terms.title}
                 contentMarkdown={terms.contentMarkdown}
-                checked={termsAccepted}
-                onCheckedChange={setTermsAccepted}
-              />
+                checked={purchaseAccepted}
+                onCheckedChange={(checked) => setAcceptedPurchase(checked ? purchaseKey : "")}
+              />}
+              {(checkoutMode === "USE_CREDITS" || cartCount > 0) && <TermsAcceptanceCheckbox
+                purpose="la reserva"
+                versionNumber={terms.versionNumber}
+                title={terms.title}
+                contentMarkdown={terms.contentMarkdown}
+                checked={bookingAccepted}
+                onCheckedChange={(checked) => setAcceptedBooking(checked ? bookingKey : "")}
+              />}
             </div>
 
             <div className="p-6 border-t border-border bg-canvas/60 space-y-2.5">
+              {toast && <p role="alert" className="text-sm text-ink">{toast.text}</p>}
               {!isAuthenticated && isLiveDb ? (
-                <Link
-                  href="/ingresar?next=/reservar"
+                <button type="button"
+                  onClick={continueAfterLogin}
                   className="btn-primary w-full text-center"
                 >
                   Ingresá con tu email para finalizar
-                </Link>
+                </button>
               ) : checkoutMode === "USE_CREDITS" ? (
                 <button
                   type="button"
                   disabled={
                     isPending ||
-                    !termsAccepted ||
+                    !bookingAccepted ||
                     cartCount === 0 ||
                     usableCredits < cartCount
                   }
@@ -1168,9 +1281,10 @@ export function BookingExplorerClient({
                   type="button"
                   disabled={
                     isPending ||
-                    !termsAccepted ||
+                    !purchaseAccepted || !couponReady ||
+                    (cartCount > 0 && !bookingAccepted) ||
                     !chosenPackObj ||
-                    (paymentMethod === "BANK_TRANSFER" && !transferRef.trim())
+                    (paymentMethod === "BANK_TRANSFER" && !transferReceipt)
                   }
                   onClick={handleProceedToCheckout}
                   className="btn-primary w-full gap-2"
@@ -1188,8 +1302,8 @@ export function BookingExplorerClient({
                 </button>
               )}
             </div>
-          </div>
-        </div>
+          </div>}
+        </BookingDialog>
       )}
     </div>
   );
