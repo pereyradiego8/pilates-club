@@ -78,9 +78,6 @@ export function DisciplinesCatalog({
                   </div>
 
                   <h3 className="text-2xl font-serif">{disc.name}</h3>
-                  <p className="text-sm text-ink-muted leading-relaxed">
-                    {disc.shortDescription}
-                  </p>
                 </div>
               </div>
 
@@ -147,9 +144,10 @@ export function DisciplinesCatalog({
               </div>
 
               <h3 className="text-3xl font-serif">{selected.name}</h3>
-              <p className="text-sm leading-relaxed text-ink-muted">
-                {selected.fullDescription}
-              </p>
+              {selected.shortDescription && selected.shortDescription !== selected.fullDescription && (
+                <p className="text-sm leading-relaxed text-ink-muted">{selected.shortDescription}</p>
+              )}
+              <p className="text-sm leading-relaxed text-ink-muted">{selected.fullDescription}</p>
 
               <div className="pt-3 flex flex-col sm:flex-row gap-2.5">
                 <Link

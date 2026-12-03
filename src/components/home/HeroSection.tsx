@@ -6,10 +6,10 @@ import { formatCurrencyARS } from "@/lib/timezone";
 
 export function HeroSection({
   content,
-  singleClass,
+  startingPack,
 }: {
   content: HeroCmsContent;
-  singleClass?: { priceArs: number };
+  startingPack?: { priceArs: number; sessionsCount: number };
 }) {
   return (
     <section className="relative overflow-hidden border-b border-border">
@@ -50,11 +50,11 @@ export function HeroSection({
               {content.subtitle}
             </p>
 
-            {singleClass && (
-              <p className="text-lg font-semibold text-white">
-                Clase suelta {formatCurrencyARS(singleClass.priceArs)}
-              </p>
-            )}
+            <p className="text-lg font-semibold text-white">
+              {startingPack
+                ? `${startingPack.sessionsCount === 1 ? "Clase suelta" : "Packs desde"} ${formatCurrencyARS(startingPack.priceArs)}`
+                : "Todavía no hay packs disponibles."}
+            </p>
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-2">
               <Link href="/reservar" className="btn-primary text-center">

@@ -15,13 +15,14 @@ export const dynamic = "force-dynamic";
 
 export default async function HomeEditorialPage() {
   const data = await getPublicSiteData();
+  const startingPack = [...data.packs].sort((a, b) => a.priceArs - b.priceArs)[0];
 
   return (
     <div className="min-h-dvh flex flex-col bg-canvas">
       <Navbar brandName={data.hero.brandName} />
 
       <main className="flex-1">
-        <HeroSection content={data.hero} singleClass={data.packs.find((pack) => pack.sessionsCount === 1)} />
+        <HeroSection content={data.hero} startingPack={startingPack} />
         <PacksSection packs={data.packs} preview={!data.isLiveDb && isStaging()} />
         <DisciplinesCatalog disciplines={data.disciplines} />
         <CoachesSection coaches={data.coaches} />
