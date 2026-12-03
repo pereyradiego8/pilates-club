@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { EditorialImage } from "./EditorialImage";
 import { MapPin } from "lucide-react";
 import type { HeroCmsContent } from "@/lib/fallback-data";
 
@@ -7,28 +8,32 @@ import { formatCurrencyARS } from "@/lib/timezone";
 export function HeroSection({
   content,
   startingPack,
+  showSampleLabel,
 }: {
   content: HeroCmsContent;
   startingPack?: { priceArs: number; sessionsCount: number };
+  showSampleLabel: boolean;
 }) {
   return (
     <section className="relative overflow-hidden border-b border-border">
       <div className="relative min-h-[54dvh] sm:min-h-[58dvh] flex items-end sm:items-center">
-        {content.heroVideoUrl ? (
+        {content.heroImageUrl && (
+          <EditorialImage
+            src={content.heroImageUrl}
+            alt={showSampleLabel ? "Foto ilustrativa" : content.brandName}
+            sizes="100vw"
+            priority
+            className="object-cover object-center"
+          />
+        )}
+        {content.heroVideoUrl && (
           <video
             src={content.heroVideoUrl}
-            poster={content.heroImageUrl}
             autoPlay
             loop
             muted
             playsInline
             className="absolute inset-0 h-full w-full object-cover"
-          />
-        ) : (
-          <img
-            src={content.heroImageUrl}
-            alt={content.brandName}
-            className="absolute inset-0 h-full w-full object-cover object-center"
           />
         )}
 
@@ -41,6 +46,8 @@ export function HeroSection({
               <MapPin className="h-3.5 w-3.5 text-brand" />
               <span>{content.eyebrow}</span>
             </div>
+
+            {showSampleLabel && <p className="text-xs text-white">Imagen de muestra</p>}
 
             <h1 className="text-4xl sm:text-6xl lg:text-[64px] font-serif font-normal text-[#F5F4F0] leading-[1.06]">
               {content.slogan}

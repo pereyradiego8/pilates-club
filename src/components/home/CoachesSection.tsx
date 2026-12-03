@@ -1,3 +1,4 @@
+import { DeferredEditorialImage } from "./EditorialImage";
 import Link from "next/link";
 import { CalendarDays } from "lucide-react";
 
@@ -37,12 +38,12 @@ export function CoachesSection({ coaches }: { coaches: PublicCoach[] }) {
             className="card-editorial overflow-hidden flex flex-col justify-between"
           >
             <div>
-              <div className="aspect-[4/5] overflow-hidden bg-canvas">
-                <img
-                  loading="lazy"
+              <div className="relative aspect-[4/5] overflow-hidden bg-canvas">
+                <DeferredEditorialImage
+                  sizes="(min-width: 1152px) 270px, (min-width: 1024px) 25vw, (min-width: 640px) 50vw, calc(100vw - 40px)"
                   src={coach.photoUrl}
                   alt={`Coach ${coach.name}`}
-                  className="h-full w-full object-cover"
+                  className="object-cover"
                 />
               </div>
 

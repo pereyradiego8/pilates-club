@@ -1,5 +1,6 @@
 import { isStaging } from "@/lib/integration-env";
 import Link from "next/link";
+import { DEFAULT_HERO_CONTENT } from "@/lib/fallback-data";
 import { CoachesSection } from "@/components/home/CoachesSection";
 import { DisciplinesCatalog } from "@/components/home/DisciplinesCatalog";
 import { EventsSection } from "@/components/home/EventsSection";
@@ -22,7 +23,11 @@ export default async function HomeEditorialPage() {
       <Navbar brandName={data.hero.brandName} />
 
       <main className="flex-1">
-        <HeroSection content={data.hero} startingPack={startingPack} />
+        <HeroSection
+          content={data.hero}
+          startingPack={startingPack}
+          showSampleLabel={isStaging() && !data.hero.heroVideoUrl && data.hero.heroImageUrl === DEFAULT_HERO_CONTENT.heroImageUrl}
+        />
         <PacksSection packs={data.packs} preview={!data.isLiveDb && isStaging()} />
         <DisciplinesCatalog disciplines={data.disciplines} />
         <CoachesSection coaches={data.coaches} />

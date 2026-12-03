@@ -1,5 +1,6 @@
 "use client";
 
+import { DeferredEditorialImage, EditorialImage } from "./EditorialImage";
 import { useState } from "react";
 import Link from "next/link";
 import { ArrowUpRight, Clock, Users, X } from "lucide-react";
@@ -52,10 +53,11 @@ export function DisciplinesCatalog({
               <div>
                 <div className="relative h-52 overflow-hidden bg-canvas">
                   {disc.coverImageUrl && (
-                    <img
+                    <DeferredEditorialImage
                       src={disc.coverImageUrl}
+                      sizes="(min-width: 1152px) 360px, (min-width: 1024px) 33vw, (min-width: 640px) 50vw, calc(100vw - 40px)"
                       alt={disc.name}
-                      className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                      className="object-cover transition-transform duration-500 group-hover:scale-105"
                     />
                   )}
                   {disc.intensityLevel && (
@@ -116,10 +118,11 @@ export function DisciplinesCatalog({
           >
             {selected.coverImageUrl && (
               <div className="relative h-48 w-full">
-                <img
+                <EditorialImage
                   src={selected.coverImageUrl}
+                  sizes="(min-width: 640px) 512px, 100vw"
                   alt={selected.name}
-                  className="h-full w-full object-cover"
+                  className="object-cover"
                 />
                 <button
                   type="button"
