@@ -364,7 +364,8 @@ const eventSchema = z.object({
   durationMinutes: z.coerce.number().int().min(30).max(600).default(90),
   priceArs: z.coerce.number().int().min(0),
   capacityTotal: z.coerce.number().int().min(1).max(100),
-  seatsSold: z.coerce.number().int().min(0).default(0),
+  seatsSold: z.coerce.number().int().min(0).optional(),
+  expectedSeatsSold: z.number().int().min(0).optional(),
   coverImageUrl: z.string().trim().optional(),
 });
 
@@ -380,7 +381,7 @@ export async function saveEventAction(rawInput: unknown) {
     const startsAtUtc = new Date(startsAtAR.getTime());
     const endsAtUtc = new Date(startsAtUtc.getTime() + data.durationMinutes * 60 * 1000);
 
-    if (data.seatsSold > data.capacityTotal) {
+    if ((data.seatsSold ?? 0) > data.capacityTotal) {
       return { ok: false as const, error: "Los cupos vendidos no pueden superar el cupo total." };
     }
 
@@ -396,11 +397,17 @@ export async function saveEventAction(rawInput: unknown) {
           endsAt: endsAtUtc,
           priceArs: data.priceArs,
           capacityTotal: data.capacityTotal,
+          seatsSold: data.seatsSold,
           coverImageUrl: data.coverImageUrl || null,
         })
-        .where(and(eq(events.id, data.id), lte(events.seatsSold, data.capacityTotal)))
+        .where(and(
+          eq(events.id, data.id),
+          data.seatsSold === undefined
+            ? lte(events.seatsSold, data.capacityTotal)
+            : eq(events.seatsSold, data.expectedSeatsSold ?? -1),
+        ))
         .returning({ id: events.id });
-      if (!updated) throw new Error("El evento no existe o el cupo es menor a las plazas ya vendidas.");
+      if (!updated) throw new Error("El evento cambió o el cupo es menor a las plazas ya vendidas. Volvé a abrir la edición y revisá las inscripciones.");
     } else {
       await db.insert(events).values({
         slug: `${slugify(data.title)}-${Date.now().toString(36).slice(-4)}`,

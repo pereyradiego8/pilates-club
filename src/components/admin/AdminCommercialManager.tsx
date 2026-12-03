@@ -77,7 +77,7 @@ export function AdminCommercialManager({
   const [isPending, startTransition] = useTransition();
   const [packEditing, setPackEditing] = useState<{ id: string; fixedWeeklySlots: number | null }>();
   const [addonEditing, setAddonEditing] = useState<{ id: string }>();
-  const [eventEditing, setEventEditing] = useState<{ id: string }>();
+  const [eventEditing, setEventEditing] = useState<{ id: string; seatsSold: number }>();
   const [packValidity, setPackValidity] = useState(30);
   const [packSlots, setPackSlots] = useState<number>();
   const [addonValidity, setAddonValidity] = useState(45);
@@ -128,6 +128,7 @@ export function AdminCommercialManager({
   const [evTime, setEvTime] = useState("11:00");
   const [evPrice, setEvPrice] = useState(32000);
   const [evCap, setEvCap] = useState(8);
+  const [evSeatsSold, setEvSeatsSold] = useState(0);
 
   return (
     <div className="space-y-10">
@@ -594,6 +595,7 @@ export function AdminCommercialManager({
                   </span>
                 <button type="button" className="btn-secondary text-xs" aria-label={`Editar ${ev.title}`} onClick={() => {
                     setEventEditing(ev);
+                    setEvSeatsSold(ev.seatsSold);
                     setEvTitle(ev.title); setEvType(ev.eventType as typeof evType); setEvDesc(ev.description);
                     setEvCoachId(ev.coachId ?? ""); setEvDate(formatDateAR(ev.startsAt, "yyyy-MM-dd")); setEvTime(formatDateAR(ev.startsAt, "HH:mm"));
                     setEvPrice(ev.priceArs); setEvCap(ev.capacityTotal); setEvImage(ev.coverImageUrl ?? "");
@@ -652,6 +654,8 @@ export function AdminCommercialManager({
                 coverImageUrl: evImage,
                 priceArs: evPrice,
                 capacityTotal: evCap,
+                seatsSold: eventEditing && evSeatsSold !== eventEditing.seatsSold ? evSeatsSold : undefined,
+                expectedSeatsSold: eventEditing?.seatsSold,
               });
               if (res.ok) {
                 setEventEditing(undefined);
@@ -732,6 +736,21 @@ export function AdminCommercialManager({
             placeholder="Cupo máximo"
             className="rounded-xl border border-border bg-canvas/50 px-3 py-2.5 text-xs"
           />
+          {eventEditing && (
+            <label className="text-xs">
+              Inscriptas confirmadas
+              <input
+                type="number"
+                required
+                min={0}
+                max={evCap}
+                step={1}
+                value={evSeatsSold}
+                onChange={(e) => setEvSeatsSold(Number(e.target.value))}
+                className="block w-full rounded-xl border border-border px-3 py-2 text-xs"
+              />
+            </label>
+          )}
           <textarea
             required
             rows={2}
