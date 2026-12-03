@@ -3,7 +3,7 @@
 import { transferReceiptPath } from "@/lib/transfer-receipt";
 import { voucherStatusLabel } from "@/lib/vouchers";
 
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { TermsAcceptanceCheckbox } from "@/components/legal/TermsAcceptanceCheckbox";
 import {
+  CANCELLATION_WINDOW_HOURS,
   evaluateSixHourCancellation,
   formatCurrencyARS,
   formatDateAR,
@@ -189,6 +190,7 @@ export function AlumnaPortalClient({
   const [optInChange, setOptInChange] = useState<boolean>();
   const [notes, setNotes] = useState(data.profile.emergencyNotes);
 
+  const [cancellationTick, refreshCancellationClock] = useState(0);
   const now = new Date();
   const upcomingBookings = data.bookings.filter(
     (b) => b.status === "CONFIRMED" && new Date(b.startsAtIso) > now
@@ -197,11 +199,22 @@ export function AlumnaPortalClient({
     (b) => !(b.status === "CONFIRMED" && new Date(b.startsAtIso) > now)
   );
 
+  const nextCancellationChange = upcomingBookings.reduce((next, booking) => {
+    const boundary = Date.parse(booking.startsAtIso) - CANCELLATION_WINDOW_HOURS * 3_600_000 + 1;
+    return boundary > now.getTime() ? Math.min(next, boundary) : next;
+  }, Infinity);
+
+  useEffect(() => {
+    if (!Number.isFinite(nextCancellationChange)) return;
+    const timer = window.setTimeout(
+      () => refreshCancellationClock((tick) => tick + 1),
+      Math.min(2_147_483_647, Math.max(0, nextCancellationChange - Date.now())),
+    );
+    return () => window.clearTimeout(timer);
+  }, [nextCancellationChange, cancellationTick]);
+
   const cancelPreview = confirmCancelBooking
-    ? evaluateSixHourCancellation(
-        new Date(confirmCancelBooking.startsAtIso),
-        new Date()
-      )
+    ? evaluateSixHourCancellation(new Date(confirmCancelBooking.startsAtIso), now)
     : null;
 
   const selectedFixedPackObj = data.fixedEligiblePacks.find(
@@ -355,8 +368,8 @@ export function AlumnaPortalClient({
                           }`}
                         >
                           {evalNow.recoversSession
-                            ? "Cancelación con recupero habilitada (>= 6 hs)"
-                            : "Menos de 6 hs: cancelar consume la sesión"}
+                            ? "6 h o más: si cancelás, recuperás la sesión"
+                            : "Menos de 6 h: si cancelás, perdés la sesión"}
                         </span>
                         <h3 className="text-2xl font-serif">
                           {b.disciplineName}
@@ -401,9 +414,9 @@ export function AlumnaPortalClient({
                     </div>
                     <span className="rounded-pill bg-canvas border border-border px-2.5 py-0.5 text-[11px] text-ink-muted">
                       {b.status === "CANCELLED_EARLY_RECOVERED"
-                        ? "Cancelada >= 6 hs (sesión recuperada)"
+                        ? "Cancelada con 6 h o más (sesión recuperada)"
                         : b.status === "CANCELLED_LATE_FORFEITED"
-                        ? "Cancelada < 6 hs (sesión consumida)"
+                        ? "Cancelada con menos de 6 h (sesión consumida)"
                         : b.status === "ATTENDED"
                         ? "Asistió"
                         : b.status}
@@ -1070,11 +1083,11 @@ export function AlumnaPortalClient({
 
             {cancelPreview.recoversSession ? (
               <div className="rounded-xl bg-status-availableBg border border-status-available/30 p-4 text-xs text-status-available leading-relaxed">
-                Faltan <strong>6 horas o más</strong>. Si cancelás, recuperás la sesión en tu pack. No hay devolución de dinero.
+                Faltan <strong>6 h o más</strong>. Si cancelás, recuperás la sesión en tu pack. No hay devolución de dinero.
               </div>
             ) : (
               <div className="rounded-xl bg-status-soldoutBg border border-status-soldout/40 p-4 text-xs text-status-soldout leading-relaxed">
-                Faltan <strong>menos de 6 horas</strong>. Si cancelás, perdés la sesión. No hay devolución de dinero.
+                Faltan <strong>menos de 6 h</strong>. Si cancelás, perdés la sesión. No hay devolución de dinero.
               </div>
             )}
 
@@ -1101,8 +1114,8 @@ export function AlumnaPortalClient({
                     }
                     setFeedback(
                       res.recoveredSession
-                        ? "Cancelaste con al menos 6 horas de anticipación. Recuperaste la sesión en tu pack."
-                        : "Reserva cancelada con menos de 6 hs: el lugar fue liberado y la sesión quedó consumida."
+                        ? "Cancelaste con 6 h o más de anticipación. Recuperaste la sesión en tu pack."
+                        : "Reserva cancelada con menos de 6 h. El lugar fue liberado y la sesión quedó consumida."
                     );
                   })
                 }
