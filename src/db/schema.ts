@@ -3,6 +3,7 @@ import {
   bigserial,
   boolean,
   check,
+  customType,
   date,
   index,
   inet,
@@ -339,6 +340,17 @@ export const orders = pgTable("orders", {
   paidAt: timestamp("paid_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => "bytea" });
+
+export const transferReceipts = pgTable("transfer_receipts", {
+  orderId: uuid("order_id").primaryKey().references(() => orders.id, { onDelete: "cascade" }),
+  contentType: text("content_type").notNull(),
+  contents: bytea("contents").notNull(),
+}, (table) => [
+  check("chk_transfer_receipt_type", sql`${table.contentType} IN ('application/pdf', 'image/jpeg', 'image/png')`),
+  check("chk_transfer_receipt_size", sql`octet_length(${table.contents}) BETWEEN 1 AND 2097152`),
+]);
 
 export const orderItems = pgTable("order_items", {
   id: uuid("id").primaryKey().defaultRandom(),

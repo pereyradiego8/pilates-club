@@ -1,5 +1,6 @@
 "use client";
 
+import { transferReceiptPath } from "@/lib/transfer-receipt";
 import { voucherStatusLabel } from "@/lib/vouchers";
 
 import { useState, useTransition } from "react";
@@ -137,8 +138,10 @@ export function AdminOperationsClient({
               >
                 <div>
                   <strong>Orden #{ord.orderNumber}</strong> · {ord.studentName} ·{" "}
-                  {formatCurrencyARS(ord.totalArs)} · Ref:{" "}
-                  <code>{ord.transferReference}</code>
+                  {formatCurrencyARS(ord.totalArs)}{" "}
+                  {ord.transferReference === transferReceiptPath(ord.id) ? (
+                    <a href={transferReceiptPath(ord.id)} className="underline">Descargar comprobante</a>
+                  ) : ord.transferReference && <code>Ref: {ord.transferReference}</code>}
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <button

@@ -1,3 +1,5 @@
+import { transferReceiptPath } from "@/lib/transfer-receipt";
+import { readCheckoutPayload, validateTransferReceipt } from "@/server/services/transfer-receipt";
 import { canShowCatalogFixtures, integrationMode, isStaging, providerSetting } from "@/lib/integration-env";
 import { releaseExpiredCheckoutHolds } from "@/server/services/checkout-holds";
 import { assertCouponCapacity, couponUsage } from "@/server/services/coupon-usage";
@@ -15,6 +17,7 @@ import {
   fixedSubscriptions,
   orderItems,
   orders,
+  transferReceipts,
   packPlans,
   users,
   weeklySchedules,
@@ -31,7 +34,6 @@ import { toArgentinaTime } from "@/lib/timezone";
 import { TermsVersionChangedError } from "@/server/services/terms-version-error";
 import { recordLegalTermsAcceptance } from "@/server/actions/terms";
 import {
-  demoCreateBankTransferOrder,
   demoSimulateOrderApproval,
   getDemoState,
 } from "@/server/demo/local-demo-store";
@@ -54,7 +56,6 @@ const createCheckoutSchema = z.object({
   fixedSlotIds: z.array(z.string()).default([]),
   couponCode: z.string().trim().optional(),
   paymentMethod: z.enum(["MERCADOPAGO", "BANK_TRANSFER"]).default("MERCADOPAGO"),
-  transferReference: z.string().trim().optional(),
   expectedTotalArs: z.number().int().nonnegative().optional(),
   acceptedTermsVersion: z.number().int().positive(),
   acceptedBookingTermsVersion: z.number().int().positive().optional(),
@@ -62,9 +63,6 @@ const createCheckoutSchema = z.object({
   input.acceptedBookingTermsVersion === input.acceptedTermsVersion, {
   message: "Aceptá también los términos de la reserva antes de continuar.",
   path: ["acceptedBookingTermsVersion"],
-}).refine((input) => input.paymentMethod !== "BANK_TRANSFER" || Boolean(input.transferReference), {
-  message: "Ingresá el número de comprobante o el enlace al recibo.",
-  path: ["transferReference"],
 });
 
 class QuoteChangedError extends Error {
@@ -77,8 +75,8 @@ function verifyQuotedTotal(expected: number | undefined, current: number) {
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const parsed = createCheckoutSchema.parse(body);
+    const { checkout, file } = await readCheckoutPayload(request);
+    const parsed = createCheckoutSchema.parse(checkout);
     const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
 
     if (
@@ -148,22 +146,7 @@ export async function POST(request: Request) {
       verifyQuotedTotal(parsed.expectedTotalArs, finalTotalArs);
 
       if (parsed.paymentMethod === "BANK_TRANSFER") {
-        if (!plan.allowBankTransfer) {
-          return NextResponse.json(
-            { error: "Este pack no tiene habilitado el pago por transferencia." },
-            { status: 400 }
-          );
-        }
-        demoCreateBankTransferOrder({
-          packPlanId: plan.id,
-          transferReference: parsed.transferReference || "Comprobante enviado",
-          totalArs: finalTotalArs,
-          termsVersion: parsed.acceptedTermsVersion,
-        });
-        return NextResponse.json({
-          checkoutUrl: `${appUrl}/mi-cuenta?pago=revision`,
-          mode: "BANK_TRANSFER_UNDER_REVIEW",
-        });
+        return NextResponse.json({ error: "La transferencia requiere almacenamiento privado habilitado." }, { status: 503 });
       }
 
       const simUrl = new URL("/checkout/simulador", appUrl);
@@ -207,6 +190,7 @@ export async function POST(request: Request) {
       );
     }
 
+    const receipt = parsed.paymentMethod === "BANK_TRANSFER" ? await validateTransferReceipt(file) : null;
     const isFixedSubscriptionInit = parsed.fixedSlotIds.length > 0;
 
     const checkoutTx = await db.transaction(async (tx) => {
@@ -409,12 +393,16 @@ export async function POST(request: Request) {
           couponId,
           paymentMethod: parsed.paymentMethod,
           paymentStatus: initialPaymentStatus,
-          transferReceiptUrl: parsed.transferReference || null,
+          transferReceiptUrl: receipt ? transferReceiptPath(orderId) : null,
           termsVersionId: legalMeta.termsVersionId,
           termsVersion: legalMeta.termsVersion,
           termsAcceptedAt: legalMeta.termsAcceptedAt,
         })
         .returning();
+
+      if (receipt) {
+        await tx.insert(transferReceipts).values({ orderId, ...receipt });
+      }
 
       if (isFixedSubscriptionInit) {
         const nowAR = toArgentinaTime(new Date());

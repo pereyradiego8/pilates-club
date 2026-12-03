@@ -1,5 +1,6 @@
 "use client";
 
+import { maxTransferReceiptBytes, transferReceiptExtensions } from "@/lib/transfer-receipt";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -176,7 +177,7 @@ export function BookingExplorerClient({
   const [paymentMethod, setPaymentMethod] = useState<
     "MERCADOPAGO" | "BANK_TRANSFER"
   >("MERCADOPAGO");
-  const [transferRef, setTransferRef] = useState("");
+  const [transferReceipt, setTransferReceipt] = useState<File | null>(null);
 
   const [checkoutMode, setCheckoutMode] = useState<"USE_CREDITS" | "BUY_PACK">(
     usableCredits > 0 && !initialPackId ? "USE_CREDITS" : "BUY_PACK"
@@ -217,9 +218,9 @@ export function BookingExplorerClient({
         setCouponInput(draft.coupon);
         setCouponRequest(draft.coupon ? { code: draft.coupon } : null);
         const selectedPlan = packs.find((p) => p.id === draft.packId);
-        const transferAllowed = selectedPlan?.allowBankTransfer && items.length === 0;
+        const transferAllowed = isLiveDb && selectedPlan?.allowBankTransfer && items.length === 0;
         setPaymentMethod(transferAllowed ? draft.payment : "MERCADOPAGO");
-        setTransferRef(transferAllowed ? saved.transferRef : "");
+        setTransferReceipt(null);
         const message = draft.mode === "BUY_PACK" && !selectedPlan ? "El pack que habías elegido ya no está disponible. Elegí otro para continuar."
           : changed ? "Actualizamos tu selección. Algunos turnos o extras ya no están disponibles en la cantidad elegida."
           : "Retomaste tu selección. Revisá el resumen antes de confirmar.";
@@ -239,14 +240,15 @@ export function BookingExplorerClient({
       setCheckoutMode("BUY_PACK");
       setDrawerOpen(true);
     }
-  }, [resumeId, isAuthenticated, initialPackId, sessions, addons, packs, replaceClasses, setSelectedPackId]);
+  }, [resumeId, isAuthenticated, isLiveDb, initialPackId, sessions, addons, packs, replaceClasses, setSelectedPackId]);
 
   // Si cambia a un pack que no permite transferencia, forzamos MERCADOPAGO
   useEffect(() => {
-    if ((!chosenPackObj?.allowBankTransfer || cartItems.length > 0) && paymentMethod === "BANK_TRANSFER") {
+    if ((!isLiveDb || !chosenPackObj?.allowBankTransfer || cartItems.length > 0) && paymentMethod === "BANK_TRANSFER") {
       setPaymentMethod("MERCADOPAGO");
+      setTransferReceipt(null);
     }
-  }, [chosenPackObj, paymentMethod, cartItems.length]);
+  }, [chosenPackObj, isLiveDb, paymentMethod, cartItems.length]);
 
   const filteredSessions = matchingSessions.filter(
     (session) => format(toArgentinaTime(session.startsAtIso), "yyyy-MM-dd") === selectedDateKey,
@@ -315,11 +317,12 @@ export function BookingExplorerClient({
   }), [checkoutMode, activePackId, cartItems, addonQtyMap, couponInput, paymentMethod]);
 
   useEffect(() => {
-    if (drawerOpen && resumedDraft) rememberCheckoutInTab(resumedDraft, checkoutDraft, transferRef);
-  }, [resumedDraft, drawerOpen, checkoutDraft, transferRef]);
+    if (drawerOpen && resumedDraft) rememberCheckoutInTab(resumedDraft, checkoutDraft, "");
+  }, [resumedDraft, drawerOpen, checkoutDraft]);
 
   function closeCheckout() {
     setDrawerOpen(false);
+    setTransferReceipt(null);
     if (resumedDraft) forgetCheckoutDraft(resumedDraft);
     setResumedDraft(null);
     setReviewNotice("");
@@ -330,7 +333,7 @@ export function BookingExplorerClient({
   }
 
   function continueAfterLogin() {
-    router.push(loginUrl(saveCheckoutDraft(checkoutDraft, transferRef)));
+    router.push(loginUrl(saveCheckoutDraft(checkoutDraft, "")));
   }
 
   const updateAddonQty = (addonId: string, delta: number, maxQty: number) => {
@@ -413,21 +416,25 @@ export function BookingExplorerClient({
 
     startTransition(async () => {
       try {
-        const res = await fetch("/api/checkout/create-session", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            packPlanId: activePackId,
-            cartSessionIds: cartItems.map((c) => c.classSessionId),
-            addonsSelected,
-            couponCode: currentCoupon?.code,
-            paymentMethod,
-            transferReference: transferRef.trim() || undefined,
-            expectedTotalArs: finalCheckoutTotalArs,
-            acceptedTermsVersion: terms.versionNumber,
-            acceptedBookingTermsVersion: cartItems.length && bookingAccepted ? terms.versionNumber : undefined,
-          }),
+        const checkout = JSON.stringify({
+          packPlanId: activePackId,
+          cartSessionIds: cartItems.map((c) => c.classSessionId),
+          addonsSelected,
+          couponCode: currentCoupon?.code,
+          paymentMethod,
+          expectedTotalArs: finalCheckoutTotalArs,
+          acceptedTermsVersion: terms.versionNumber,
+          acceptedBookingTermsVersion: cartItems.length && bookingAccepted ? terms.versionNumber : undefined,
         });
+        let request: RequestInit = { method: "POST", headers: { "Content-Type": "application/json" }, body: checkout };
+        if (paymentMethod === "BANK_TRANSFER") {
+          if (!transferReceipt) return;
+          const form = new FormData();
+          form.set("checkout", checkout);
+          form.set("receipt", transferReceipt);
+          request = { method: "POST", body: form };
+        }
+        const res = await fetch("/api/checkout/create-session", request);
         const data = await res.json();
         if (!res.ok) {
           if (res.status === 401) {
@@ -1165,7 +1172,7 @@ export function BookingExplorerClient({
                     </div>
 
                     {/* Opción secundaria de transferencia SOLO si la dueña la activó en este pack */}
-                    {chosenPackObj?.allowBankTransfer && cartItems.length === 0 && (
+                    {isLiveDb && chosenPackObj?.allowBankTransfer && cartItems.length === 0 && (
                       <div className="rounded-xl border border-border bg-canvas/40 p-3.5 space-y-2.5">
                         <p className="text-xs font-semibold text-ink">
                           Medio de pago habilitado para este pack
@@ -1173,7 +1180,7 @@ export function BookingExplorerClient({
                         <div className="grid grid-cols-2 gap-2 text-xs">
                           <button
                             type="button"
-                            onClick={() => setPaymentMethod("MERCADOPAGO")}
+                            onClick={() => { setPaymentMethod("MERCADOPAGO"); setTransferReceipt(null); }}
                             className={`rounded-lg border p-2 font-medium ${
                               paymentMethod === "MERCADOPAGO"
                                 ? "border-ink bg-surface"
@@ -1195,13 +1202,23 @@ export function BookingExplorerClient({
                           </button>
                         </div>
                         {paymentMethod === "BANK_TRANSFER" && (
-                          <input
-                            required
-                            value={transferRef}
-                            onChange={(e) => setTransferRef(e.target.value)}
-                            placeholder="Pegá nro. de comprobante o link al recibo (Alias: PILATES.CLUB.CABA)"
-                            className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-xs"
-                          />
+                          <label className="block space-y-1">
+                            <span>Comprobante de transferencia (PDF, JPG o PNG, hasta 2 MB)</span>
+                            <input
+                              type="file"
+                              accept={Object.keys(transferReceiptExtensions).join(",")}
+                              onChange={(event) => {
+                                const file = event.target.files?.[0];
+                                const valid = file && file.size > 0 && file.size <= maxTransferReceiptBytes &&
+                                  Object.hasOwn(transferReceiptExtensions, file.type);
+                                setTransferReceipt(valid ? file : null);
+                                if (file && !valid) event.target.value = "";
+                                setToast(file && !valid ? { type: "err", text: "Elegí un PDF, JPG o PNG de hasta 2 MB." } : null);
+                              }}
+                              className="w-full rounded-lg border border-border bg-canvas/50 px-3 py-2 text-xs"
+                            />
+                            <span className="block text-ink-muted">Alias: PILATES.CLUB.CABA</span>
+                          </label>
                         )}
                       </div>
                     )}
@@ -1289,7 +1306,7 @@ export function BookingExplorerClient({
                     !purchaseAccepted || !couponReady ||
                     (cartCount > 0 && !bookingAccepted) ||
                     !chosenPackObj ||
-                    (paymentMethod === "BANK_TRANSFER" && !transferRef.trim())
+                    (paymentMethod === "BANK_TRANSFER" && !transferReceipt)
                   }
                   onClick={handleProceedToCheckout}
                   className="btn-primary w-full gap-2"

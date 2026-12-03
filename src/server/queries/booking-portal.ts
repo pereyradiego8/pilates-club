@@ -1,3 +1,4 @@
+import { transferReceiptPath } from "@/lib/transfer-receipt";
 import { canShowCatalogFixtures } from "@/lib/integration-env";
 import { TZDate } from "@date-fns/tz";
 import { addDays } from "date-fns";
@@ -552,6 +553,7 @@ export async function getAlumnaPortalData() {
       paymentMethod: o.paymentMethod as "MERCADOPAGO" | "BANK_TRANSFER",
       paymentStatus: o.paymentStatus,
       termsVersion: o.termsVersion,
+      hasTransferReceipt: o.transferReceiptUrl === transferReceiptPath(o.id),
       createdAtIso: o.createdAt.toISOString(),
       paidAtIso: o.paidAt?.toISOString() ?? null,
     })),

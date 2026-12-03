@@ -1,5 +1,6 @@
 "use client";
 
+import { transferReceiptPath } from "@/lib/transfer-receipt";
 import { voucherStatusLabel } from "@/lib/vouchers";
 
 import { useState, useTransition } from "react";
@@ -98,6 +99,7 @@ interface PortalProps {
       paymentMethod?: string;
       paymentStatus: string;
       termsVersion: number;
+      hasTransferReceipt?: boolean;
       createdAtIso: string;
     }>;
     vouchers: Array<{
@@ -921,6 +923,9 @@ export function AlumnaPortalClient({
                         {formatDateAR(o.createdAtIso, "d 'de' MMMM yyyy")} · T&C
                         aceptados v{o.termsVersion}
                       </p>
+                      {o.hasTransferReceipt && <a className="underline" href={transferReceiptPath(o.id)}>
+                        Descargar comprobante
+                      </a>}
                     </div>
                     <div className="text-right">
                       <p className="font-semibold text-sm text-ink">
