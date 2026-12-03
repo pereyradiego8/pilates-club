@@ -162,7 +162,7 @@ export async function joinClassWaitlistAction(classSessionId: string) {
 const preferencesSchema = z.object({
   fullName: z.string().trim().min(2, "Ingresá tu nombre."),
   phoneE164: z.string().trim().optional(),
-  whatsappOptIn: z.boolean(),
+  whatsappOptIn: z.boolean().optional(),
   emergencyNotes: z.string().trim().max(500).optional(),
 });
 
@@ -174,7 +174,7 @@ export async function updateAlumnaPreferencesAction(rawInput: unknown) {
       const demo = getDemoState();
       demo.profile.fullName = data.fullName;
       demo.profile.phoneE164 = data.phoneE164 ?? "";
-      demo.profile.whatsappOptIn = data.whatsappOptIn;
+      if (data.whatsappOptIn !== undefined) demo.profile.whatsappOptIn = data.whatsappOptIn;
       demo.profile.emergencyNotes = data.emergencyNotes ?? "";
       revalidatePath("/mi-cuenta");
       return { ok: true as const };
@@ -191,8 +191,10 @@ export async function updateAlumnaPreferencesAction(rawInput: unknown) {
       .set({
         fullName: data.fullName,
         phoneE164: data.phoneE164 || null,
-        whatsappOptIn: data.whatsappOptIn,
-        whatsappOptInAt: data.whatsappOptIn ? new Date() : null,
+        ...(data.whatsappOptIn === undefined ? {} : {
+          whatsappOptIn: data.whatsappOptIn,
+          whatsappOptInAt: data.whatsappOptIn ? new Date() : null,
+        }),
         emergencyNotes: data.emergencyNotes || null,
       })
       .where(eq(users.id, user.id));

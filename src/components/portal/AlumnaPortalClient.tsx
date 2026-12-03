@@ -186,7 +186,7 @@ export function AlumnaPortalClient({
   // Estado formulario WhatsApp & perfil
   const [fullName, setFullName] = useState(data.profile.fullName);
   const [phone, setPhone] = useState(data.profile.phoneE164);
-  const [optIn, setOptIn] = useState(data.profile.whatsappOptIn);
+  const [optInChange, setOptInChange] = useState<boolean>();
   const [notes, setNotes] = useState(data.profile.emergencyNotes);
 
   const now = new Date();
@@ -963,9 +963,10 @@ export function AlumnaPortalClient({
               const res = await updateAlumnaPreferencesAction({
                 fullName,
                 phoneE164: phone,
-                whatsappOptIn: optIn,
+                whatsappOptIn: optInChange,
                 emergencyNotes: notes,
               });
+              if (res.ok) setOptInChange(undefined);
               setFeedback(
                 res.ok
                   ? "Preferencias de WhatsApp y perfil guardadas."
@@ -1006,8 +1007,8 @@ export function AlumnaPortalClient({
           <label className="flex items-start gap-3 rounded-editorial border border-border bg-canvas/60 p-4 cursor-pointer">
             <input
               type="checkbox"
-              checked={optIn}
-              onChange={(e) => setOptIn(e.target.checked)}
+              checked={optInChange ?? data.profile.whatsappOptIn}
+              onChange={(e) => setOptInChange(e.target.checked)}
               className="mt-0.5 h-5 w-5 accent-[#262523]"
             />
             <span className="text-xs sm:text-sm text-ink leading-relaxed">
