@@ -370,6 +370,12 @@ export function BookingExplorerClient({
     });
   };
 
+  const refreshTerms = () => {
+    setAcceptedBooking("");
+    setAcceptedPurchase("");
+    router.refresh();
+  };
+
   const handleConfirmWithExistingPacks = () => {
     if (!bookingAccepted) return;
     setToast(null);
@@ -385,6 +391,7 @@ export function BookingExplorerClient({
           continueAfterLogin();
           return;
         }
+        if ("code" in res && res.code === "TERMS_CHANGED") refreshTerms();
         setToast({ type: "err", text: res.error });
         return;
       }
@@ -427,7 +434,9 @@ export function BookingExplorerClient({
             continueAfterLogin();
             return;
           }
-          if (data.code === "QUOTE_CHANGED") {
+          if (data.code === "TERMS_CHANGED") {
+            refreshTerms();
+          } else if (data.code === "QUOTE_CHANGED") {
             setAcceptedPurchase("");
             router.refresh();
           }

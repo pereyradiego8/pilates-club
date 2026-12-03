@@ -1,5 +1,6 @@
 "use server";
 
+import { TermsVersionChangedError } from "@/server/services/terms-version-error";
 import { createHash } from "crypto";
 import { desc, eq, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
@@ -111,6 +112,7 @@ export async function recordLegalTermsAcceptance(
     referenceId: string;
   }
 ) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext('pilates.terms.publish'))`);
   const [currentTerms] = await tx
     .select()
     .from(termsVersions)
@@ -123,9 +125,7 @@ export async function recordLegalTermsAcceptance(
   }
 
   if (currentTerms.versionNumber !== params.acceptedTermsVersionNumber) {
-    throw new Error(
-      "Los Términos y Condiciones se actualizaron recientemente. Por favor revisalos y aceptá la versión vigente."
-    );
+    throw new TermsVersionChangedError();
   }
 
   const reqHeaders = await headers();

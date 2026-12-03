@@ -28,6 +28,7 @@ import {
 } from "@/lib/mercadopago";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { toArgentinaTime } from "@/lib/timezone";
+import { TermsVersionChangedError } from "@/server/services/terms-version-error";
 import { recordLegalTermsAcceptance } from "@/server/actions/terms";
 import {
   demoCreateBankTransferOrder,
@@ -676,6 +677,9 @@ export async function POST(request: Request) {
       mode: "DB_SANDBOX",
     });
   } catch (err) {
+    if (err instanceof TermsVersionChangedError) {
+      return NextResponse.json({ error: err.message, code: "TERMS_CHANGED" }, { status: 409 });
+    }
     if (err instanceof QuoteChangedError) {
       return NextResponse.json({ error: err.message, code: "QUOTE_CHANGED" }, { status: 409 });
     }

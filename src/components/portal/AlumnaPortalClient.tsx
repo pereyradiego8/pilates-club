@@ -4,6 +4,7 @@ import { voucherStatusLabel } from "@/lib/vouchers";
 
 import { useState, useTransition } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   Calendar,
@@ -153,6 +154,7 @@ export function AlumnaPortalClient({
   initialBanner,
   initialTab = "RESERVAS",
 }: PortalProps) {
+  const router = useRouter();
   const [tab, setTab] = useState<
     "RESERVAS" | "PACKS" | "FIJO" | "COMPRAS" | "WHATSAPP"
   >(initialTab);
@@ -231,6 +233,11 @@ export function AlumnaPortalClient({
       });
       const json = await res.json();
       if (!res.ok) {
+        if (json.code === "TERMS_CHANGED") {
+          setPurchaseConsent("");
+          setSlotConsent("");
+          router.refresh();
+        }
         setFeedback(json.error ?? "No se pudo iniciar la suscripción.");
         return;
       }

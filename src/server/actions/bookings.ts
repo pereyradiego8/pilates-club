@@ -23,6 +23,7 @@ import {
   confirmMultiClassBookingBatchWithPack,
   executeSixHourCancellationTx,
 } from "@/server/services/booking-engine";
+import { TermsVersionChangedError } from "@/server/services/terms-version-error";
 import { requireAdminOrStaff } from "./admin-guard";
 
 const confirmBatchSchema = z.object({
@@ -72,6 +73,7 @@ export async function confirmBookingBatchAction(rawInput: unknown) {
   } catch (err) {
     return {
       ok: false as const,
+      code: err instanceof TermsVersionChangedError ? "TERMS_CHANGED" as const : undefined,
       error: err instanceof Error ? err.message : "No pudimos confirmar tu reserva.",
     };
   }
