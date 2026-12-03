@@ -16,7 +16,7 @@ import {
   orderItems,
 } from "@/db/schema";
 import { fetchMpPaymentById, updateMpPreapprovalCardToken } from "@/lib/mercadopago";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 import { AR_TIMEZONE, computeNextFixedSubscriptionWindow } from "@/lib/timezone";
 import { getDemoState } from "@/server/demo/local-demo-store";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
@@ -359,10 +359,7 @@ export async function cancelMyFixedSubscriptionAction(subscriptionId: string) {
       return { ok: true as const };
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
     if (!user) return { ok: false as const, error: "Sesión expirada." };
 
     await cancelFixedSubscriptionByUser({
@@ -398,10 +395,7 @@ export async function updateMySubscriptionCardAction(params: {
       return { ok: true as const };
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
     if (!user) return { ok: false as const, error: "Sesión expirada." };
 
     const [sub] = await db

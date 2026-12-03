@@ -1,8 +1,10 @@
 "use server";
 
 import { authReturnPath } from "@/lib/auth-return";
-import { headers } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { z } from "zod";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { makeStagingSession, stagingAuthEnabled, stagingAuthRequested, stagingCookie, stagingFixtures, stagingSessionSeconds } from "@/lib/staging-auth";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
 const requestOtpSchema = z.object({
@@ -13,13 +15,21 @@ const requestOtpSchema = z.object({
 
 const verifyOtpSchema = z.object({
   email: z.string().trim().toLowerCase().email(),
-  token: z.string().trim().length(6, "El código debe tener 6 dígitos."),
+  token: z.string().trim().min(6).max(24),
 });
 
 export async function requestEmailOtpAction(rawInput: unknown) {
   const parsed = requestOtpSchema.safeParse(rawInput);
   if (!parsed.success) {
     return { ok: false as const, error: parsed.error.issues[0].message };
+  }
+
+  if (stagingAuthRequested()) {
+    if (!stagingAuthEnabled()) return { ok: false as const, error: "El acceso simulado de staging aún no está configurado." };
+    if (!stagingFixtures.some((user) => user.email === parsed.data.email)) {
+      return { ok: false as const, error: "Usá una cuenta ficticia de staging." };
+    }
+    return { ok: true as const, simulated: true, message: "Ingresá el código de prueba de este rol." };
   }
 
   const supabase = await createSupabaseServerClient();
@@ -48,6 +58,7 @@ export async function requestEmailOtpAction(rawInput: unknown) {
 
   return {
     ok: true as const,
+    simulated: false,
     message: "Te enviamos un código de 6 dígitos a tu correo para que ingreses sin contraseña.",
   };
 }
@@ -56,6 +67,26 @@ export async function verifyEmailOtpAction(rawInput: unknown) {
   const parsed = verifyOtpSchema.safeParse(rawInput);
   if (!parsed.success) {
     return { ok: false as const, error: parsed.error.issues[0].message };
+  }
+
+  if (stagingAuthRequested()) {
+    if (!stagingAuthEnabled()) return { ok: false as const, error: "El acceso simulado de staging aún no está configurado." };
+    const { email, token } = parsed.data;
+    const expected = createHmac("sha256", process.env.PILATES_STAGING_AUTH_SECRET!)
+      .update(`login:${email}`).digest("hex").slice(0, 24);
+    if (!/^[a-f0-9]{24}$/.test(token) || !timingSafeEqual(Buffer.from(token), Buffer.from(expected))) {
+      return { ok: false as const, error: "El código de prueba es inválido." };
+    }
+    const session = await makeStagingSession(email);
+    if (!session) return { ok: false as const, error: "La cuenta de prueba no está disponible." };
+    (await cookies()).set(stagingCookie, session, {
+      httpOnly: true, sameSite: "lax", secure: process.env.VERCEL_ENV === "preview",
+      path: "/", maxAge: stagingSessionSeconds,
+    });
+    return { ok: true as const };
+  }
+  if (!/^\d{6}$/.test(parsed.data.token)) {
+    return { ok: false as const, error: "El código debe tener 6 dígitos." };
   }
 
   const supabase = await createSupabaseServerClient();

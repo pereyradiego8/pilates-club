@@ -1,5 +1,5 @@
 import { recordWhatsAppDelivery } from "@/server/services/notifications";
-import { providerSetting } from "@/lib/integration-env";
+import { integrationMode, isStaging, providerSetting } from "@/lib/integration-env";
 import { createHmac, timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
 import { and, eq } from "drizzle-orm";
@@ -75,7 +75,9 @@ export async function POST(request: Request) {
   const signatureValid = isValidMetaSignature(
     rawBody,
     request.headers.get("x-hub-signature-256"),
-    providerSetting("WHATSAPP", "WHATSAPP_APP_SECRET") ?? ""
+    (isStaging() && integrationMode("WHATSAPP") === "mock"
+      ? process.env.PILATES_STAGING_WHATSAPP_APP_SECRET
+      : providerSetting("WHATSAPP", "WHATSAPP_APP_SECRET")) ?? ""
   );
 
   if (!signatureValid) {

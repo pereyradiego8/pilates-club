@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { users } from "@/db/schema";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
 
 export async function requireAdminOrStaff() {
@@ -11,10 +11,7 @@ export async function requireAdminOrStaff() {
     );
   }
 
-  const supabase = await createSupabaseServerClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser();
 
   if (!user) {
     throw new Error("Tu sesión expiró. Volvé a ingresar.");

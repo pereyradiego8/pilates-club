@@ -8,7 +8,7 @@ import { headers } from "next/headers";
 import { z } from "zod";
 import { db, type DbTransaction } from "@/db";
 import { termsAcceptances, termsVersions, users } from "@/db/schema";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 
 export async function getCurrentTermsVersion() {
   const [current] = await db
@@ -30,10 +30,7 @@ const publishTermsSchema = z.object({
  * calcula su hash SHA-256 e incrementa automáticamente `version_number`.
  */
 export async function publishTermsVersionFromAdminAction(rawInput: unknown) {
-  const supabase = await createSupabaseServerClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser();
 
   if (!user) return { ok: false as const, error: "No autenticado." };
 

@@ -26,7 +26,7 @@ import {
 import {
   FALLBACK_WEEKLY_FIXED_SLOTS,
 } from "@/lib/fallback-data";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 import { AR_TIMEZONE, toArgentinaTime } from "@/lib/timezone";
 import { getDemoState } from "@/server/demo/local-demo-store";
 import { getPublicSiteData, isDatabaseConfigured } from "./public-site";
@@ -106,10 +106,7 @@ export async function getBookingExplorerData() {
     };
   }
 
-  const supabase = await createSupabaseServerClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser();
 
   const now = new Date();
   const horizon = addDays(now, 21);
@@ -324,10 +321,7 @@ export async function getAlumnaPortalData() {
     };
   }
 
-  const supabase = await createSupabaseServerClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser();
 
   if (!user) return null;
 

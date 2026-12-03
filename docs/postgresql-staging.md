@@ -16,3 +16,14 @@ Las migraciones de Drizzle están en `supabase/drizzle`. La línea base reproduc
 3. Ejecutá `npm run db:migrate`. Se aplican las migraciones restantes. Comprobá órdenes, créditos, consentimientos y el acceso por rol antes de promover el resultado.
 
 Para cambios de esquema posteriores, editá `src/db/schema.ts` y ejecutá `npm run db:generate`. Conservá el historial y sus archivos de metadatos en Git.
+
+## Acceso de prueba sin correo real
+
+En Preview o en desarrollo local, configurá `PILATES_STAGING_AUTH_MODE=mock`, un secreto
+hexadecimal aleatorio de al menos 40 caracteres en `PILATES_STAGING_AUTH_SECRET` y aplicá
+el seed con ese mismo modo. Las cuentas son `alumna@pilates-staging.invalid`,
+`staff@pilates-staging.invalid` y `admin@pilates-staging.invalid`. En `/ingresar` pedí el
+código para la cuenta deseada y pegá los primeros 24 caracteres hexadecimales de
+`HMAC-SHA-256(PILATES_STAGING_AUTH_SECRET, "login:" + correo)`. Compartí solo el código
+del rol correspondiente por un canal privado. El secreto queda en el servidor.
+Las integraciones de salida usan mock y el cron manual usa `CRON_SECRET`.

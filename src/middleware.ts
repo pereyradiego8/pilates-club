@@ -1,3 +1,4 @@
+import { readStagingSession, stagingAuthRequested, stagingCookie } from "@/lib/staging-auth";
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
@@ -9,6 +10,19 @@ export async function middleware(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
   const isProtectedRoute =
     pathname.startsWith("/mi-cuenta") || pathname.startsWith("/admin");
+
+  if (stagingAuthRequested()) {
+    const user = await readStagingSession(request.cookies.get(stagingCookie)?.value);
+    if (isProtectedRoute && !user) {
+      const loginUrl = new URL("/ingresar", request.url);
+      loginUrl.searchParams.set("next", pathname);
+      return NextResponse.redirect(loginUrl);
+    }
+    if (pathname.startsWith("/admin") && user?.role === "ALUMNA") {
+      return NextResponse.redirect(new URL("/mi-cuenta", request.url));
+    }
+    return supabaseResponse;
+  }
 
   const isPlaceholderEnv =
     !supabaseUrl ||

@@ -12,7 +12,7 @@ import {
   users,
   waitlistEntries,
 } from "@/db/schema";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 import {
   demoCancelBooking,
   demoConfirmBookingsWithPacks,
@@ -46,10 +46,7 @@ export async function confirmBookingBatchAction(rawInput: unknown) {
       return res;
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
 
     if (!user) {
       return {
@@ -89,10 +86,7 @@ export async function cancelBookingAction(bookingId: string) {
       return res;
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
 
     if (!user) {
       return { ok: false as const, error: "Sesión expirada." };
@@ -127,10 +121,7 @@ export async function joinClassWaitlistAction(classSessionId: string) {
       return { ok: true as const };
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
 
     if (!user) {
       return {
@@ -180,10 +171,7 @@ export async function updateAlumnaPreferencesAction(rawInput: unknown) {
       return { ok: true as const };
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
     if (!user) return { ok: false as const, error: "Sesión expirada." };
 
     await db

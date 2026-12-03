@@ -29,7 +29,7 @@ import {
   canSimulateFixedEnrollment,
   hasRealMercadoPagoToken,
 } from "@/lib/mercadopago";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 import { toArgentinaTime } from "@/lib/timezone";
 import { TermsVersionChangedError } from "@/server/services/terms-version-error";
 import { recordLegalTermsAcceptance } from "@/server/actions/terms";
@@ -178,10 +178,7 @@ export async function POST(request: Request) {
     // =========================================================================
     // MODO PRODUCTIVO POSTGRESQL TRANSACCIONAL
     // =========================================================================
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+    const user = await getSessionUser();
 
     if (!user) {
       return NextResponse.json(
@@ -615,7 +612,7 @@ export async function POST(request: Request) {
 
     if (parsed.paymentMethod === "BANK_TRANSFER") {
       return NextResponse.json({
-        checkoutUrl: `${appUrl}/mi-cuenta?pago=revision`,
+        checkoutUrl: "/mi-cuenta?pago=revision",
         mode: "BANK_TRANSFER_UNDER_REVIEW",
       });
     }
@@ -661,7 +658,7 @@ export async function POST(request: Request) {
     simUrl.searchParams.set("totalArs", String(checkoutTx.order.totalArs));
 
     return NextResponse.json({
-      checkoutUrl: simUrl.toString(),
+      checkoutUrl: simUrl.pathname + simUrl.search,
       mode: "DB_SANDBOX",
     });
   } catch (err) {
@@ -754,8 +751,7 @@ export async function PUT(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
-  const supabase = await createSupabaseServerClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const user = await getSessionUser();
   const orderId = z.string().uuid().safeParse(body.orderId);
   if (!user || !orderId.success) {
     return NextResponse.json({ error: "Orden simulada no disponible." }, { status: 403 });

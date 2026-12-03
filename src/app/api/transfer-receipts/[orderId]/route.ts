@@ -3,7 +3,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { orders, transferReceipts, users } from "@/db/schema";
 import { transferReceiptExtensions, type TransferReceiptType } from "@/lib/transfer-receipt";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/server";
 import { isDatabaseConfigured } from "@/server/queries/public-site";
 
 const privateHeaders = { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" };
@@ -14,8 +14,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ ord
     return new Response(null, { status: 404, headers: privateHeaders });
   }
 
-  const supabase = await createSupabaseServerClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const user = await getSessionUser();
   if (!user) return new Response(null, { status: 401, headers: privateHeaders });
 
   const staff = db.select({ id: users.id }).from(users)

@@ -2,7 +2,9 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { databaseUrl, integrationMode, providerSetting, schedulerMode } = require("../src/lib/integration-env.ts");
 
-test("la matriz aísla mocks y credenciales de prueba en Preview", () => {
+const { stagingAuthEnabled, makeStagingSession, readStagingSession } = require("../src/lib/staging-auth.ts");
+
+test("la matriz aísla mocks y credenciales de prueba en Preview", async () => {
   const original = process.env;
   try {
     process.env = {
@@ -11,7 +13,7 @@ test("la matriz aísla mocks y credenciales de prueba en Preview", () => {
       MP_ACCESS_TOKEN: "production-token", PILATES_TEST_MP_ACCESS_TOKEN: "test-token",
       WHATSAPP_ACCESS_TOKEN: "production-whatsapp", PILATES_TEST_WHATSAPP_ACCESS_TOKEN: "test-whatsapp",
       RESEND_API_KEY: "production-email", PILATES_TEST_RESEND_API_KEY: "test-email",
-      PILATES_SCHEDULER: "manual",
+      PILATES_SCHEDULER: "manual", PILATES_STAGING_AUTH_MODE: "mock", PILATES_STAGING_AUTH_SECRET: "a".repeat(48),
     };
     for (const [service, variable, expected] of [
       ["MP", "MP_ACCESS_TOKEN", "test-token"],
@@ -26,6 +28,10 @@ test("la matriz aísla mocks y credenciales de prueba en Preview", () => {
     }
     assert.equal(databaseUrl(), "postgres://staging");
     assert.equal(schedulerMode(), "manual");
+    assert.equal(stagingAuthEnabled(), true);
+    const session = await makeStagingSession("staff@pilates-staging.invalid");
+    assert.equal((await readStagingSession(session)).role, "STAFF");
+    assert.equal(await readStagingSession(session.replace("staff", "admin")), null);
     delete process.env.PILATES_TEST_MP_ACCESS_TOKEN;
     assert.equal(providerSetting("MP", "MP_ACCESS_TOKEN"), undefined);
 
@@ -42,6 +48,8 @@ test("la matriz aísla mocks y credenciales de prueba en Preview", () => {
     assert.equal(integrationMode("EMAIL"), "disabled");
     assert.equal(providerSetting("MP", "MP_ACCESS_TOKEN"), undefined);
     assert.equal(databaseUrl(), "postgres://production");
+    assert.equal(stagingAuthEnabled(), false);
+    assert.equal(await readStagingSession(session), null);
     assert.equal(schedulerMode(), "disabled");
   } finally {
     process.env = original;

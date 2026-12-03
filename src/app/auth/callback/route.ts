@@ -1,3 +1,4 @@
+import { stagingAuthRequested } from "@/lib/staging-auth";
 import { authReturnPath, loginUrl } from "@/lib/auth-return";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
@@ -6,7 +7,7 @@ export async function GET(request: Request) {
   const code = searchParams.get("code");
   const next = authReturnPath(searchParams.get("next"));
 
-  if (code) {
+  if (code && !stagingAuthRequested()) {
     const supabase = await createSupabaseServerClient();
     const { error } = await supabase.auth.exchangeCodeForSession(code);
     if (!error) {
